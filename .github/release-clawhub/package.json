@@ -1,0 +1,8 @@
+{
+  "name": "raiw-release-clawhub",
+  "private": true,
+  "version": "0.0.0",
+  "dependencies": {
+    "clawhub": "0.27.0"
+  }
+}
