@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import io
 import logging
+import struct
 import warnings
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -61,6 +63,7 @@ class ImageReadLimits:
 
 DEFAULT_IMAGE_READ_LIMITS = ImageReadLimits()
 _MAX_DECODED_BYTES_PER_PIXEL = 4 * 4
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 
 def _read_compressed_image(path: str | Path, limit: int) -> bytes | None:
@@ -76,22 +79,31 @@ def _read_compressed_image(path: str | Path, limit: int) -> bytes | None:
 
 
 def _header_within_limits(encoded: bytes, limits: ImageReadLimits) -> bool:
-    """Validate raster geometry with Pillow's lazy header parser before decoding."""
-    try:
-        from PIL import Image
-    except Exception:
-        return False
+    """Validate PNG IHDR or Pillow-reported geometry before native decoding."""
+    if encoded.startswith(_PNG_SIGNATURE):
+        # OpenCV accepts PNGs with damaged ancillary metadata that Pillow rejects.
+        # Their first IHDR still supplies the native decoder's raster dimensions.
+        if len(encoded) < 33 or encoded[8:16] != b"\x00\x00\x00\rIHDR":
+            return False
+        if zlib.crc32(encoded[12:29]) & 0xFFFFFFFF != struct.unpack_from(">I", encoded, 29)[0]:
+            return False
+        width, height = struct.unpack_from(">II", encoded, 16)
+    else:
+        try:
+            from PIL import Image
+        except Exception:
+            return False
 
-    _register_heif()
-    try:
-        with warnings.catch_warnings():
-            # The repository policy below is stricter than Pillow's process-global
-            # warning threshold and returns a normal read failure for oversized input.
-            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
-            with Image.open(io.BytesIO(encoded)) as image:
-                width, height = image.size
-    except Exception:
-        return False
+        _register_heif()
+        try:
+            with warnings.catch_warnings():
+                # The repository policy below is stricter than Pillow's process-global
+                # warning threshold and returns a normal read failure for oversized input.
+                warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+                with Image.open(io.BytesIO(encoded)) as image:
+                    width, height = image.size
+        except Exception:
+            return False
 
     pixels = width * height
     estimated_decoded_bytes = pixels * _MAX_DECODED_BYTES_PER_PIXEL
