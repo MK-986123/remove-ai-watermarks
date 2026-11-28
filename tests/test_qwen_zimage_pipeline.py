@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -245,6 +246,24 @@ def test_face_stage_loads_in_its_own_dtype_when_the_global_stage_differs(monkeyp
     # Z-Image is the one that crashed; SAM never did, but it read the same wrong field.
     assert captured["zimage"] == torch.bfloat16
     assert captured["sam"] == torch.bfloat16
+
+
+def test_explicit_hf_token_is_scoped_to_model_loading(monkeypatch):
+    from remove_ai_watermarks._internal.two_stage_pipeline import _scoped_hf_token
+
+    monkeypatch.setenv("HF_TOKEN", "ambient-token")
+    with _scoped_hf_token("explicit-token"):
+        assert os.environ["HF_TOKEN"] == "explicit-token"
+    assert os.environ["HF_TOKEN"] == "ambient-token"
+
+    with pytest.raises(RuntimeError, match="load failed"), _scoped_hf_token("explicit-token"):
+        raise RuntimeError("load failed")
+    assert os.environ["HF_TOKEN"] == "ambient-token"
+
+    monkeypatch.delenv("HF_TOKEN")
+    with _scoped_hf_token("explicit-token"):
+        assert os.environ["HF_TOKEN"] == "explicit-token"
+    assert "HF_TOKEN" not in os.environ
 
 
 def test_resident_face_models_disable_vram_offload():

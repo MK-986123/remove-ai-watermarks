@@ -330,7 +330,26 @@ _seed_option = click.option(
     help="Random seed for reproducibility. Default 0: all profiles are certified "
     "at a fixed seed, because SynthID removal near the strength floor is seed-dependent.",
 )
-_hf_token_option = click.option("--hf-token", type=str, default=None, help="Hugging Face API token.")
+
+
+def _prompt_hf_token(
+    _ctx: click.Context,
+    _param: click.Parameter,
+    enabled: bool,
+) -> str | None:
+    """Read an explicitly requested token without placing it in process arguments."""
+    if not enabled:
+        return None
+    return click.prompt("Hugging Face API token", hide_input=True)
+
+
+_hf_token_option = click.option(
+    "--hf-token",
+    is_flag=True,
+    default=False,
+    callback=_prompt_hf_token,
+    help="Prompt for a Hugging Face API token without placing it in process arguments; HF_TOKEN is also supported.",
+)
 _max_resolution_option = click.option(
     "--max-resolution",
     type=int,

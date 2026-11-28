@@ -33,6 +33,7 @@ from remove_ai_watermarks._internal.two_stage_pipeline import (
     TwoStageZImagePipeline,
     _cache_static_prompt_embeddings,
     _resize_to_target,
+    _scoped_hf_token,
     build_canny_control_image,
     edge_pad_to_grid,
 )
@@ -124,10 +125,12 @@ class QwenZImagePipeline(TwoStageZImagePipeline):
     def _load_global(self) -> Any:
         if self._qwen_pipe is not None:
             return self._qwen_pipe
+        with _scoped_hf_token(self.hf_token):
+            return QwenZImagePipeline._load_global_with_token(self)
+
+    def _load_global_with_token(self) -> Any:
         self._require_cuda()
         os.environ.setdefault("DIFFSYNTH_DOWNLOAD_SOURCE", "huggingface")
-        if self.hf_token:
-            os.environ.setdefault("HF_TOKEN", self.hf_token)
         try:
             from diffsynth.pipelines.qwen_image import ControlNetInput, ModelConfig, QwenImagePipeline
         except ImportError as exc:
@@ -332,10 +335,14 @@ class Qwen21ZImagePipeline(TwoStageZImagePipeline):
     def _load_global(self) -> Any:
         if self._qwen21_pipe is not None:
             return self._qwen21_pipe
+        with _scoped_hf_token(self.hf_token):
+            # Experimental Qwen-2.1 siblings reuse this wrapper as an unbound
+            # kernel, so dispatch the concrete implementation explicitly.
+            return Qwen21ZImagePipeline._load_global_with_token(self)
+
+    def _load_global_with_token(self) -> Any:
         self._require_cuda()
         os.environ.setdefault("DIFFSYNTH_DOWNLOAD_SOURCE", "huggingface")
-        if self.hf_token:
-            os.environ.setdefault("HF_TOKEN", self.hf_token)
         try:
             from diffsynth.configs import VRAM_MANAGEMENT_MODULE_MAPS
             from diffsynth.core import ModelConfig
