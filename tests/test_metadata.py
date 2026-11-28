@@ -2559,6 +2559,33 @@ class TestContainerRouting:
             remove_ai_metadata(bigtiff, tmp_path / "big_out.tif")
         assert not (tmp_path / "big_out.tif").exists()
 
+    def test_tiff_zero_candidates_are_merged_without_crossing_protected_spans(self):
+        from remove_ai_watermarks._internal.tiff_strip import _zeroable_spans
+
+        protected = [(20, 30), (0, 10), (8, 20), (60, 65), (20, 30)]
+        candidates = [(12, 18), (30, 35), (34, 40), (40, 45), (46, 50), (55, 70), (30, 35)]
+
+        assert _zeroable_spans(candidates, protected) == [(30, 45), (46, 50)]
+
+    def test_tiff_strip_rejects_overlapping_ifds_that_exceed_the_entry_budget(self, tmp_path: Path):
+        from remove_ai_watermarks._internal.tiff_strip import strip_tiff_metadata_lossless
+
+        # Three four-entry IFDs begin two bytes apart. Every table is individually
+        # in bounds, but together they claim more entries than this file can contain.
+        malformed = bytearray(108)
+        malformed[:8] = b"MM\x00*" + struct.pack(">I", 8)
+        struct.pack_into(">H", malformed, 8, 1)
+        struct.pack_into(">HHII", malformed, 10, 330, 4, 3, 26)
+        struct.pack_into(">I", malformed, 22, 0)
+        struct.pack_into(">III", malformed, 26, 50, 52, 54)
+        struct.pack_into(">HHH", malformed, 50, 4, 4, 4)
+        source = tmp_path / "overlapping_ifds.tif"
+        output = tmp_path / "clean.tif"
+        source.write_bytes(malformed)
+
+        assert not strip_tiff_metadata_lossless(source, output)
+        assert not output.exists()
+
     def test_c2pa_chunk_after_large_wav_data_reaches_the_head_scan(self, tmp_path: Path):
         # C2PA puts a RIFF manifest in the last top-level chunk; audio longer than the
         # head window pushed it out of every byte detector's view.

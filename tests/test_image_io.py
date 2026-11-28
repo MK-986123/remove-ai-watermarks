@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import io
+import struct
+import zlib
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import cv2
@@ -26,6 +29,17 @@ def _make_bgr() -> np.ndarray:
     img = np.zeros((8, 8, 3), dtype=np.uint8)
     img[2:6, 2:6] = (10, 120, 240)  # a BGR block so the round-trip is checkable
     return img
+
+
+def _compact_png_header(width: int, height: int) -> bytes:
+    """A tiny PNG whose IHDR advertises arbitrary dimensions without pixel data."""
+
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        body = kind + payload
+        return struct.pack(">I", len(payload)) + body + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(b"")) + chunk(b"IEND", b"")
 
 
 class TestUnicodeRoundTrip:
@@ -120,6 +134,57 @@ class TestFailureSemantics:
         # An unwritable path must return False (cv2.imwrite contract), not raise.
         path = tmp_path / "no-such-dir" / "out.png"
         assert image_io.imwrite(path, _make_bgr()) is False
+
+
+class TestDecodeBudgets:
+    @staticmethod
+    def _native_decode_must_not_run(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("native decoder reached before the image budget")
+
+    def test_compressed_bytes_are_bounded_before_parsing(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        path = tmp_path / "compressed-limit.png"
+        encoded = _compact_png_header(1, 1)
+        path.write_bytes(encoded)
+        limits = replace(image_io.DEFAULT_IMAGE_READ_LIMITS, max_compressed_bytes=len(encoded) - 1)
+        monkeypatch.setattr(cv2, "imdecode", self._native_decode_must_not_run)
+
+        assert image_io.imread(path, limits=limits) is None
+
+    @pytest.mark.parametrize(
+        ("width", "height", "limits"),
+        [
+            (
+                image_io.DEFAULT_IMAGE_READ_LIMITS.max_width + 1,
+                1,
+                image_io.DEFAULT_IMAGE_READ_LIMITS,
+            ),
+            (
+                1,
+                image_io.DEFAULT_IMAGE_READ_LIMITS.max_height + 1,
+                image_io.DEFAULT_IMAGE_READ_LIMITS,
+            ),
+            (
+                10_000,
+                4_001,
+                replace(image_io.DEFAULT_IMAGE_READ_LIMITS, max_decoded_bytes=1_000_000_000),
+            ),
+            (8_192, 4_097, image_io.DEFAULT_IMAGE_READ_LIMITS),
+        ],
+        ids=("width", "height", "pixels", "decoded-bytes"),
+    )
+    def test_oversized_header_never_reaches_native_decode(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        width: int,
+        height: int,
+        limits: image_io.ImageReadLimits,
+    ) -> None:
+        path = tmp_path / "oversized.png"
+        path.write_bytes(_compact_png_header(width, height))
+        monkeypatch.setattr(cv2, "imdecode", self._native_decode_must_not_run)
+
+        assert image_io.imread(path, limits=limits) is None
 
 
 def _avif_writable() -> bool:

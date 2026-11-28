@@ -12,12 +12,17 @@ Three verified bugs are locked in here:
    (the box walker returns early), so ``remove_ai_metadata`` could emit a
    shorter file and report success. The fix returns the input unchanged when the
    walk does not reach EOF.
+
+3. The ISOBMFF video sample scanner independently accepted and eagerly expanded
+   millions of ``stsc``, ``stsz``, and ``stco`` / ``co64`` entries. The fix
+   applies one aggregate byte/work budget and reads only the current entries.
 """
 
 from __future__ import annotations
 
 import struct
 import tracemalloc
+from io import BytesIO
 from typing import TYPE_CHECKING
 
 from remove_ai_watermarks import metadata
@@ -106,6 +111,60 @@ class TestPngLengthClampNoAlloc:
 
 def _box(box_type: bytes, payload: bytes) -> bytes:
     return struct.pack(">I", 8 + len(payload)) + box_type + payload
+
+
+def _full_box(box_type: bytes, payload: bytes) -> bytes:
+    return _box(box_type, b"\x00\x00\x00\x00" + payload)
+
+
+class _BoundedReadStream(BytesIO):
+    def read(self, size: int = -1) -> bytes:
+        assert 0 <= size <= 12
+        return super().read(size)
+
+
+class TestIsobmffSampleTableBudget:
+    def test_aggregate_budget_is_shared_across_tracks(self):
+        budget = isobmff._StblScanBudget()
+        ordinary_track = (1, 200_000, 4, 50_000, 8)
+
+        assert budget.consume(*ordinary_track)
+        assert budget.consume(*ordinary_track)
+        assert not budget.consume(*ordinary_track)
+
+    def test_valid_table_encodings_are_read_incrementally(self):
+        nal = b"\x65\x00"
+        sample = struct.pack(">I", len(nal)) + nal
+        avcc = _box(b"avcC", b"\x01\x64\x00\x1f\xff")
+        stsd = _full_box(b"stsd", struct.pack(">I", 1) + _box(b"avc1", b"\x00" * 78 + avcc))
+        stsc = _full_box(b"stsc", struct.pack(">I", 2) + struct.pack(">IIIIII", 1, 1, 1, 2, 1, 1))
+
+        for chunk_type, fixed_size, chunk_format in ((b"stco", False, ">III"), (b"co64", True, ">IQQ")):
+            stsz_payload = (
+                struct.pack(">II", len(sample), 2)
+                if fixed_size
+                else struct.pack(">IIII", 0, 2, len(sample), len(sample))
+            )
+            stsz = _full_box(b"stsz", stsz_payload)
+            chunk_template = _full_box(chunk_type, struct.pack(chunk_format, 2, 0, 0))
+            sample_offset = len(stsd + stsc + stsz + chunk_template)
+            chunk_offsets = _full_box(
+                chunk_type,
+                struct.pack(chunk_format, 2, sample_offset, sample_offset + len(sample)),
+            )
+            stbl = stsd + stsc + stsz + chunk_offsets
+            stream = _BoundedReadStream(stbl + sample + sample)
+
+            parsed = isobmff._scan_video_stbl_sei(
+                stream,
+                0,
+                len(stbl),
+                len(stream.getbuffer()),
+                set(),
+                set(),
+            )
+
+            assert parsed is True
 
 
 class TestIsobmffStripFailSafe:

@@ -94,6 +94,9 @@ C2PA_ASCII_ARMOR_END = "-----END C2PA MANIFEST-----"
 
 _WINDOWS_AI_TEXT_WATERMARK = "\u200b\u034f\u2060\u200b"
 
+_MAX_STEGO_DECOMPRESSED_BYTES = 1 << 20
+_MAX_STEGO_COMPRESSION_RATIO = 100
+
 DEFAULT_TEXT_REWRITER_MODEL = "Qwen/Qwen2.5-1.5B-Instruct"
 _TEXT_REWRITE_SYSTEM_PROMPT = (
     "Rewrite the user's passage in fresh, natural wording while preserving every fact, "
@@ -804,6 +807,21 @@ def _decode_printable_utf8(raw: bytes, *, min_printable_ratio: float = 0.8) -> s
     return decoded
 
 
+def _decompress_stego_payload(payload: bytes, *, wbits: int = zlib.MAX_WBITS) -> bytes | None:
+    """Inflate one complete zlib stream within absolute and compression-ratio limits."""
+    if not payload:
+        return None
+    max_output = min(_MAX_STEGO_DECOMPRESSED_BYTES, len(payload) * _MAX_STEGO_COMPRESSION_RATIO)
+    try:
+        inflater = zlib.decompressobj(wbits)
+        decoded = inflater.decompress(payload, max_output + 1)
+    except zlib.error:
+        return None
+    if len(decoded) > max_output or not inflater.eof:
+        return None
+    return decoded
+
+
 def _parse_innamark_tag(raw_bytes: bytes) -> str | None:
     """Parse and verify a standard ``InnamarkTag`` frame from decoded base-4 whitespace bytes."""
     if len(raw_bytes) < 2:
@@ -848,10 +866,10 @@ def _parse_innamark_tag(raw_bytes: bytes) -> str | None:
 
     body = tag_slice[offset:]
     if is_compressed:
-        try:
-            body = zlib.decompress(body, -zlib.MAX_WBITS)
-        except zlib.error:
+        decoded_body = _decompress_stego_payload(body, wbits=-zlib.MAX_WBITS)
+        if decoded_body is None:
             return None
+        body = decoded_body
     return _decode_printable_utf8(body, min_printable_ratio=0.75)
 
 
@@ -1028,10 +1046,8 @@ def _detect_variation_selector_stego_payload(
             if len(bit_bytes) >= 2 and bit_bytes[0] in (0x00, 0x01):
                 payload_bytes = bit_bytes[1:]
                 if bit_bytes[0] == 0x01:
-                    try:
-                        payload_bytes = zlib.decompress(payload_bytes)
-                    except zlib.error:
-                        payload_bytes = b""
+                    decompressed = _decompress_stego_payload(payload_bytes)
+                    payload_bytes = b"" if decompressed is None else decompressed
                 decoded = _decode_printable_utf8(payload_bytes)
                 if decoded is not None:
                     found["stegmoji"] = decoded
@@ -2178,11 +2194,15 @@ def remove_text_metadata(
 _BLOCK_SPAN_RE = re.compile(
     r"(?P<fenced_code>^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?\n[ \t]*(?:```|~~~)[ \t]*(?=\n|$))"
     r"|(?P<math_block>\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\])"
-    r"|(?P<html_block><(?:script|style|pre|code|head|svg|math)\b[^>]*>[\s\S]*?"
-    r"</(?:script|style|pre|code|head|svg|math)\s*>)"
     r"|(?P<markdown_structure>^(?:[ \t]*#{1,6}[ \t]+[^\n]+|[ \t]*\|[^\n]+\|[ \t]*(?=\n|$)"
     r"|[ \t]*\[[^\]]+\]:[ \t]+\S+[^\n]*))",
     re.IGNORECASE | re.MULTILINE,
+)
+
+_HTML_BLOCK_TAG_RE = re.compile(
+    r"<(?:(?P<closing>/)(?:script|style|pre|code|head|svg|math)\s*"
+    r"|(?:script|style|pre|code|head|svg|math)\b[^<>]*)>",
+    re.IGNORECASE,
 )
 
 _INLINE_SPAN_RE = re.compile(
@@ -2199,6 +2219,56 @@ _INLINE_SPAN_RE = re.compile(
 def _make_prose_or_ws_span(piece: str) -> TextSpan:
     is_ws = piece.isspace()
     return TextSpan(kind="whitespace" if is_ws else "prose", text=piece, locked=is_ws)
+
+
+def _iter_html_block_spans(text: str, start: int = 0) -> Iterator[tuple[int, int]]:
+    """Yield supported HTML blocks without restarting a closing-tag search at each opener."""
+    block_start: int | None = None
+    for match in _HTML_BLOCK_TAG_RE.finditer(text, start):
+        if match.group("closing") is None:
+            if block_start is None:
+                block_start = match.start()
+        elif block_start is not None:
+            # Preserve the previous expression's first-supported-closer boundary.
+            yield block_start, match.end()
+            block_start = None
+
+
+def _iter_block_spans(text: str) -> Iterator[tuple[int, int, str]]:
+    """Merge regular block spans with the monotonic HTML block scan."""
+    regular_matches = iter(_BLOCK_SPAN_RE.finditer(text))
+    html_matches = iter(_iter_html_block_spans(text))
+    regular = next(regular_matches, None)
+    html = next(html_matches, None)
+    cursor = 0
+
+    while regular is not None or html is not None:
+        if regular is not None and (html is None or regular.start() <= html[0]):
+            selected_regular = True
+            start, end = regular.span()
+            kind = regular.lastgroup or "fenced_code"
+            regular = next(regular_matches, None)
+        else:
+            selected_regular = False
+            if html is None:
+                break
+            start, end = html
+            kind = "html_block"
+            html = next(html_matches, None)
+
+        if start < cursor:
+            if end > cursor:
+                # Restart a crossing candidate at the accepted block boundary;
+                # content inside one block cannot open another block after it.
+                if selected_regular:
+                    regular_matches = iter(_BLOCK_SPAN_RE.finditer(text, cursor))
+                    regular = next(regular_matches, None)
+                else:
+                    html_matches = iter(_iter_html_block_spans(text, cursor))
+                    html = next(html_matches, None)
+            continue
+        yield start, end, kind
+        cursor = end
 
 
 def split_protected_text_spans(text: str) -> tuple[TextSpan, ...]:
@@ -2260,12 +2330,10 @@ def split_protected_text_spans(text: str) -> tuple[TextSpan, ...]:
                 spans.append(_make_prose_or_ws_span(part[cursor:]))
 
     cursor = 0
-    for match in _BLOCK_SPAN_RE.finditer(text):
-        start, end = match.span()
+    for start, end, group_name in _iter_block_spans(text):
         if start > cursor:
             _emit_prose_and_inline(text[cursor:start])
-        group_name = match.lastgroup or "fenced_code"
-        spans.append(TextSpan(kind=group_name, text=match.group(0), locked=True))  # type: ignore[arg-type]
+        spans.append(TextSpan(kind=group_name, text=text[start:end], locked=True))  # type: ignore[arg-type]
         cursor = end
 
     if cursor < len(text):
