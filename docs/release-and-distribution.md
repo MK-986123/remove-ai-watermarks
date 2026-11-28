@@ -170,20 +170,10 @@ write access.
 
 ## Agent skill
 
-The Agent Skill and Claude plugin live in this repository:
+The Agent Skill lives in this repository:
 
 - [`skills/remove-ai-watermarks/`](../skills/remove-ai-watermarks/) is the
   portable Agent Skills package;
-- [`skills/.claude-plugin/plugin.json`](../skills/.claude-plugin/plugin.json)
-  is the Claude plugin manifest, with source `./skills` so an install copies
-  only the skill tree;
-- [`.claude-plugin/marketplace.json`](../.claude-plugin/marketplace.json)
-  makes the repository a Claude Code marketplace;
-- [`.codex-plugin/plugin.json`](../.codex-plugin/plugin.json) is the Codex
-  plugin manifest, pointing at the same `./skills/` tree, with its icon in
-  [`assets/icon.svg`](../assets/icon.svg);
-- [`.cursor-plugin/plugin.json`](../.cursor-plugin/plugin.json) is the Cursor
-  plugin manifest, pointing at `./skills/` and [`assets/icon.svg`](../assets/icon.svg);
 - [`gemini-extension.json`](../gemini-extension.json) is the Gemini CLI
   extension manifest, loading `skills/remove-ai-watermarks/SKILL.md` and the
   `remove-ai-watermarks mcp` server.
@@ -196,8 +186,7 @@ must update the skill in the same commit. User-facing install steps live in
 After the skill files reach the default branch:
 
 - `npx skills add wiltodelta/remove-ai-watermarks` installs from GitHub;
-- SkillsMP can index the public `SKILL.md`;
-- Claude Code users can run `/plugin marketplace add wiltodelta/remove-ai-watermarks`.
+- SkillsMP can index the public `SKILL.md`.
 
 ClawHub publishes automatically: the `clawhub` job in `distribute.yml` compares
 the `SKILL.md` version with the published one on every GitHub Release and
@@ -208,29 +197,20 @@ job invokes `./node_modules/.bin/clawhub` explicitly. It needs the
 the secret the job skips with a notice. A submission waits for ClawHub
 security scans before the listing goes public, so a green job means
 "submitted", not "listed": verify the live catalog before calling the
-surface complete. The Claude community marketplace remains a manual,
-authenticated publish. Do not treat any listing as complete until the live
-catalog shows the skill.
+surface complete. Do not treat any listing as complete until the live catalog
+shows the skill.
 
 When `metadata.version` in `SKILL.md` changes, finish the catalog follow-up as
 part of the release that carries that version:
 
 1. Verify the automatic ClawHub submission and then the live version. Do not
    publish it a second time by hand.
-2. If the Claude community directory listing is live, publish the updated
-   plugin through its authenticated submission surface and verify the listing.
-   If the original submission is still under review, leave it pending rather
-   than opening a duplicate.
-3. If the AI Skills Catalog listing is live, send the new skill version through
+2. If the AI Skills Catalog listing is live, send the new skill version through
    the update route supplied with its acceptance. The catalog stores compatible
    packages as well as source metadata, so a GitHub push alone is not a verified
    update. If no update control was supplied, contact the catalog or resubmit
    and verify the resulting listing. Do not duplicate a pending initial review.
-4. If the OpenAI plugin directory listing has been approved, upload the new
-   plugin archive through the Platform portal and verify the published version.
-   Until the initial product-specific review is approved, there is no release
-   action beyond tracking that review.
-5. SkillsMP, skills.sh, AgenticSkills, and the awesome lists point at GitHub or
+3. SkillsMP, skills.sh, AgenticSkills, and the awesome lists point at GitHub or
    refresh from it. Do not resubmit a routine version bump. Contact them or open
    a new PR only when their public description, category, tags, or repository
    URL must change.
