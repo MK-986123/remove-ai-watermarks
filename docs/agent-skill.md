@@ -15,23 +15,15 @@ format:
 npx skills add wiltodelta/remove-ai-watermarks
 ```
 
-Claude Code, from this repository as a marketplace:
-
-```text
-/plugin marketplace add wiltodelta/remove-ai-watermarks
-/plugin install remove-ai-watermarks@remove-ai-watermarks
-```
-
 SkillsMP indexes public GitHub `SKILL.md` files and does not need a separate
-upload. ClawHub and the Claude community marketplace are explicit publishes;
+upload. ClawHub is an explicit publish;
 see [Release and distribution](release-and-distribution.md#agent-skill).
 
-Every maintainer skill under `.claude/skills/` carries `metadata.internal: true`.
-The skills CLI discovers every `SKILL.md` in that directory, so without the flag
-`npx skills add` offers it and skills.sh lists it beside the published skill.
-`tests/test_agent_skill.py` fails on a project skill that lacks it.
-
 ## Where the skill can actually be listed
+
+This fork no longer includes the Claude, Codex, or Cursor plugin manifests.
+The plugin-directory entries below record earlier submission history; they are
+not current installation paths for this fork.
 
 Most skill catalogs are install registries, not discovery engines. A listing
 without search traffic does not bring people to the CLI or to
@@ -76,21 +68,13 @@ Do these in order after the skill is on the default branch.
      the ClawHub listing shows organic installs.
    - `hashgraph-online/awesome-codex-plugins`: merged 2026-10-19 as
      [PR 541](https://github.com/hashgraph-online/awesome-codex-plugins/pull/541).
-     It lists only Codex plugins, so the entry depends on
-     `.codex-plugin/plugin.json` and the icon in `assets/icon.svg`. Its
-     contribution CI runs `scripts/validate-plugin-pr.py` against the
-     repository's `HEAD.zip`, then the HOL plugin scanner with a minimum score
-     of 80 and no high finding, as `continue-on-error`. The scanner's
-     `\beval\s*\(` rule also matches PyTorch's `.eval()`, which is why the code
-     calls `.train(False)`. Before changing the plugin, rescan with
-     `uvx --from plugin-scanner==3.49.0 plugin-scanner scan . --min-score 80 --fail-on-severity high`
-     (86 with no high finding on 2026-10-17; the loss is a tracked video over
-     the scanner's 16 MiB file budget).
+     This fork no longer includes the Codex plugin manifest, so that historical
+     listing does not describe the current repository.
    - `punkpeye/awesome-mcp-servers`: submitted 2026-10-18 as
      [PR 16924](https://github.com/punkpeye/awesome-mcp-servers/pull/16924) for
      the MCP server. The list requires a Glama listing and the Glama score
      badge; its bot checks both and labels the PR `has-glama`.
-5. **Claude community marketplace.** Form at
+5. **Former Claude community marketplace submission.** Form at
    [platform.claude.com/plugins/submit](https://platform.claude.com/plugins/submit)
    (individuals) or the claude.ai directory form (Team/Enterprise). Validate
    with `claude plugin validate` first. SUBMITTED 2026-09-07 for Claude Code
@@ -132,7 +116,7 @@ Do these in order after the skill is on the default branch.
    already has an add-watermark skill; this is the removal counterpart, framed
    as the user's own content. ClawHub disallows deception, impersonation, and
    fake-engagement install loops.
-7. **OpenAI ChatGPT / Codex plugin directory.** Skills-only plugins are a
+7. **Former OpenAI ChatGPT / Codex plugin directory plan.** Skills-only plugins are a
    supported submission type at
    [platform.openai.com/plugins](https://platform.openai.com/plugins). This is
    the largest consumer surface that actually reviews listings. It needs Apps
@@ -212,11 +196,9 @@ Raise `MIN_CLI_VERSION` in `scripts/probe.py` in the same change as any referenc
 that names a command, flag or value the previous release lacked. Left behind, it tells an agent its
 CLI is current right before it types an option that build rejects.
 
-Bump `metadata.version` in `SKILL.md` plus `version` in
-`skills/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`,
-`.codex-plugin/plugin.json`, `.cursor-plugin/plugin.json` and
-`gemini-extension.json` when the skill instructions change. That version is independent of the PyPI package
-version.
+Bump `metadata.version` in `SKILL.md` and `version` in
+`gemini-extension.json` when the skill instructions change. That version is
+independent of the PyPI package version.
 
 ## Behavior evals
 
