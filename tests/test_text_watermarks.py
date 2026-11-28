@@ -357,6 +357,42 @@ def test_span_protected_regeneration_locks_technical_spans_verbatim(tmp_path: Pa
         assert locked_literal in res2.cleaned_text
 
 
+@pytest.mark.parametrize("tag", ["script", "style", "pre", "code", "head", "svg", "math"])
+def test_supported_html_blocks_remain_locked(tag: str) -> None:
+    block = f'<{tag} data-label="sample">protected <em>body</em></{tag}>'
+    source = f"Before.\n{block}\nAfter."
+
+    spans = split_protected_text_spans(source)
+
+    assert "".join(span.text for span in spans) == source
+    assert [(span.text, span.locked) for span in spans if span.kind == "html_block"] == [(block, True)]
+
+
+def test_unclosed_html_openers_do_not_form_blocks() -> None:
+    tags = ("script", "style", "pre", "code", "head", "svg", "math")
+    openers = "".join(f"<{tag}>" for tag in tags) * 64
+    source = f"{openers}ordinary prose"
+
+    spans = split_protected_text_spans(source)
+
+    assert "".join(span.text for span in spans) == source
+    assert not any(span.kind == "html_block" for span in spans)
+    assert sum(span.kind == "html_tag" for span in spans) == len(tags) * 64
+
+
+def test_html_content_does_not_capture_following_math_delimiters() -> None:
+    html = '<script>const marker = "$$";</script>'
+    math = "$$x + 1$$"
+    source = f"{html}\n{math}"
+
+    spans = split_protected_text_spans(source)
+
+    assert [(span.kind, span.text) for span in spans if span.kind != "whitespace"] == [
+        ("html_block", html),
+        ("math_block", math),
+    ]
+
+
 def test_keyed_statistical_watermark_scorers_detect_and_clear_after_regeneration() -> None:
     pytest.importorskip("torch")
     pytest.importorskip("transformers")
@@ -545,6 +581,40 @@ def test_innamark_stegcloak_subtext_stegmoji_groundtruth_and_zw_binary_forensics
     stegmoji_doc = f"Emoji{stegmoji_vs} carrier."
     assert decode_stego_payloads(stegmoji_doc)["stegmoji"] == "AI"
     assert remove_text_metadata(stegmoji_doc).cleaned_text == "Emoji carrier."
+
+    compressed_stegmoji_bytes = b"\x01" + zlib.compress(b"compressed AI")
+    compressed_stegmoji_bits = "".join(f"{b:08b}" for b in compressed_stegmoji_bytes)
+    compressed_stegmoji_vs = "".join("\ufe0e" if bit == "0" else "\ufe0f" for bit in compressed_stegmoji_bits)
+    compressed_stegmoji_doc = f"Emoji{compressed_stegmoji_vs} carrier."
+    assert decode_stego_payloads(compressed_stegmoji_doc)["stegmoji"] == "compressed AI"
+    assert remove_text_metadata(compressed_stegmoji_doc).cleaned_text == "Emoji carrier."
+
+
+def test_compressed_stego_payloads_reject_excessive_expansion() -> None:
+    oversized_payload = "A" * 20_000
+    cover = " ".join(["word"] * 500)
+    innamark_doc = encode_innamark(cover, oversized_payload, compressed=True, crc32=True)
+    assert "innamark" not in decode_stego_payloads(innamark_doc)
+    assert "innamark_payload" not in identify_text(innamark_doc).metadata_markers
+    assert remove_text_metadata(innamark_doc).cleaned_text == cover
+
+    stegmoji_bytes = b"\x01" + zlib.compress(oversized_payload.encode())
+    stegmoji_bits = "".join(f"{b:08b}" for b in stegmoji_bytes)
+    stegmoji_vs = "".join("\ufe0e" if bit == "0" else "\ufe0f" for bit in stegmoji_bits)
+    stegmoji_doc = f"Emoji{stegmoji_vs} carrier."
+    assert "stegmoji" not in decode_stego_payloads(stegmoji_doc)
+    assert "stegmoji_payload" not in identify_text(stegmoji_doc).metadata_markers
+    assert remove_text_metadata(stegmoji_doc).cleaned_text == "Emoji carrier."
+
+
+def test_stego_decompression_requires_bounded_complete_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = b"bounded payload"
+    compressed = zlib.compress(payload)
+    assert text_module._decompress_stego_payload(compressed) == payload
+    assert text_module._decompress_stego_payload(compressed[:-1]) is None
+
+    monkeypatch.setattr(text_module, "_MAX_STEGO_DECOMPRESSED_BYTES", len(payload) - 1)
+    assert text_module._decompress_stego_payload(compressed) is None
 
 
 @pytest.mark.parametrize(

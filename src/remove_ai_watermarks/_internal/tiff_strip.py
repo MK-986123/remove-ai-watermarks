@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import struct
+from collections import deque
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -57,6 +58,43 @@ _BLOB_METADATA_TAGS = frozenset({_TAG_XMP, _TAG_IPTC, _TAG_PHOTOSHOP})
 _INSPECTABLE_METADATA_TAGS = _TEXT_METADATA_TAGS | _BLOB_METADATA_TAGS
 
 
+class _TiffWorkBudget:
+    """Keep parser work proportional to the bytes available in a classic TIFF.
+
+    Non-overlapping structures fit these size-derived limits; repeated or
+    overlapping references cannot amplify aggregate work beyond the input size.
+    """
+
+    def __init__(self, size: int) -> None:
+        payload_size = max(0, size - 8)
+        self.ifds = max(1, payload_size // 6)  # count plus next-IFD pointer
+        self.entries = payload_size // 12  # bytes in one IFD entry
+        self.array_values = size  # at least one source byte per decoded value
+        self.inspected_bytes = size  # each source byte is inspected at most once in aggregate
+        self.spans = size  # no more unique tracked ranges than source bytes
+
+    def _take(self, field: str, amount: int) -> None:
+        remaining = int(getattr(self, field))
+        if amount < 0 or amount > remaining:
+            raise ValueError(f"TIFF {field.replace('_', ' ')} exceeds aggregate work budget")
+        setattr(self, field, remaining - amount)
+
+    def take_ifd(self) -> None:
+        self._take("ifds", 1)
+
+    def take_entries(self, count: int) -> None:
+        self._take("entries", count)
+
+    def take_array_values(self, count: int) -> None:
+        self._take("array_values", count)
+
+    def take_inspected_bytes(self, count: int) -> None:
+        self._take("inspected_bytes", count)
+
+    def take_span(self) -> None:
+        self._take("spans", 1)
+
+
 def is_classic_tiff(head: bytes) -> bool:
     """Return True when ``head`` begins with a classic 32-bit TIFF/DNG header."""
     return len(head) >= 4 and head[:4] in (b"II*\x00", b"MM\x00*")
@@ -76,6 +114,7 @@ def _read_int_array(
     field_type: int,
     count: int,
     val_field: bytes,
+    budget: _TiffWorkBudget,
 ) -> list[int]:
     """Decode a SHORT, LONG, or IFD tag array (inline or out-of-line)."""
     if field_type not in (3, 4, 13) or count <= 0:
@@ -84,10 +123,12 @@ def _read_int_array(
     total = elem_size * count
     fmt = f"{endian}{count}{'H' if field_type == 3 else 'I'}"
     if total <= 4:
+        budget.take_array_values(count)
         return list(struct.unpack_from(fmt, val_field, 0))
     offset = _read_u32(val_field, endian, 0)
     if offset + total > len(data):
         return []
+    budget.take_array_values(count)
     return list(struct.unpack_from(fmt, data, offset))
 
 
@@ -117,12 +158,16 @@ def _slice_tag_bytes(
     count: int,
     val_field: bytes,
     ext_span: tuple[int, int] | None,
+    budget: _TiffWorkBudget,
 ) -> bytes:
     """Materialize raw tag bytes only when a metadata predicate needs to inspect them."""
     if ext_span is not None:
+        budget.take_inspected_bytes(ext_span[1] - ext_span[0])
         return bytes(data[ext_span[0] : ext_span[1]])
     byte_len = _TYPE_SIZES.get(field_type, 1) * count
-    return bytes(val_field[:byte_len]) if byte_len > 0 else b""
+    raw = bytes(val_field[:byte_len]) if byte_len > 0 else b""
+    budget.take_inspected_bytes(len(raw))
+    return raw
 
 
 def _bytes_carry_ai_markers(raw: bytes) -> bool:
@@ -161,9 +206,35 @@ def _should_strip_tag(tag_id: int, raw: bytes, *, keep_standard: bool) -> bool:
     return False
 
 
-def _overlaps_any(span: tuple[int, int], protected: list[tuple[int, int]]) -> bool:
-    start, end = span
-    return any(start < p_end and p_start < end for p_start, p_end in protected)
+def _merge_spans(spans: list[tuple[int, int]] | set[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return the union of spans in start order, removing duplicates and overlaps."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(set(spans)):
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1] = (merged[-1][0], end)
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _zeroable_spans(
+    candidates: list[tuple[int, int]] | set[tuple[int, int]],
+    protected: list[tuple[int, int]] | set[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return the candidate union after excluding every candidate touching protected data."""
+    if not candidates:
+        return []
+    merged_protected = _merge_spans(protected)
+    protected_idx = 0
+    zeroable: list[tuple[int, int]] = []
+    for start, end in sorted(set(candidates)):
+        while protected_idx < len(merged_protected) and merged_protected[protected_idx][1] <= start:
+            protected_idx += 1
+        if protected_idx < len(merged_protected) and merged_protected[protected_idx][0] < end:
+            continue
+        zeroable.append((start, end))
+    return _merge_spans(zeroable)
 
 
 def strip_tiff_metadata_lossless(source_path: Path, output_path: Path, *, keep_standard: bool = True) -> bool:
@@ -191,16 +262,34 @@ def strip_tiff_metadata_lossless(source_path: Path, output_path: Path, *, keep_s
         if stream.readinto(buf) != size:
             return False
 
+    budget = _TiffWorkBudget(size)
+    budget.take_ifd()
     visited_ifds: set[int] = set()
-    queue: list[tuple[int, bool, bool]] = [(first_ifd, False, False)]  # (offset, is_exif, drop_whole_ifd)
+    queued_ifds: set[int] = {first_ifd}
+    queue: deque[tuple[int, bool, bool]] = deque([(first_ifd, False, False)])  # (offset, is_exif, drop_whole_ifd)
 
-    protected: list[tuple[int, int]] = [(0, 8)]
+    budget.take_span()
+    protected: set[tuple[int, int]] = {(0, 8)}
     ifd_updates: list[tuple[int, list[bytes], int, int]] = []  # (offset, kept_entries, next_ifd, orig_count)
-    zero_candidates: list[tuple[int, int]] = []
+    zero_candidates: set[tuple[int, int]] = set()
+
+    def add_span(target: set[tuple[int, int]], span: tuple[int, int]) -> None:
+        if span in target:
+            return
+        budget.take_span()
+        target.add(span)
+
+    def enqueue_ifd(offset: int, is_exif: bool, drop_whole_ifd: bool) -> None:
+        if offset in visited_ifds or offset in queued_ifds:
+            return
+        budget.take_ifd()
+        queued_ifds.add(offset)
+        queue.append((offset, is_exif, drop_whole_ifd))
 
     try:
         while queue:
-            ifd_off, is_exif, drop_whole_ifd = queue.pop(0)
+            ifd_off, is_exif, drop_whole_ifd = queue.popleft()
+            queued_ifds.discard(ifd_off)
             if ifd_off == 0 or ifd_off in visited_ifds:
                 continue
             if ifd_off < 8 or ifd_off + 2 > size:
@@ -211,9 +300,10 @@ def strip_tiff_metadata_lossless(source_path: Path, output_path: Path, *, keep_s
             table_end = ifd_off + 2 + entry_count * 12 + 4
             if table_end > size:
                 return False
+            budget.take_entries(entry_count)
 
             if drop_whole_ifd:
-                zero_candidates.append((ifd_off, table_end))
+                add_span(zero_candidates, (ifd_off, table_end))
                 for idx in range(entry_count):
                     e_off = ifd_off + 2 + idx * 12
                     tag_id = _read_u16(buf, endian, e_off)
@@ -222,15 +312,15 @@ def strip_tiff_metadata_lossless(source_path: Path, output_path: Path, *, keep_s
                     val_bytes = bytes(buf[e_off + 8 : e_off + 12])
                     ext_span = _external_span(size, endian, tag_id, field_type, count, val_bytes)
                     if ext_span is not None:
-                        zero_candidates.append(ext_span)
+                        add_span(zero_candidates, ext_span)
                 continue
 
-            protected.append((ifd_off, table_end))
+            add_span(protected, (ifd_off, table_end))
             next_ifd = _read_u32(buf, endian, ifd_off + 2 + entry_count * 12)
             if next_ifd != 0:
                 if next_ifd < 8 or next_ifd >= size:
                     return False
-                queue.append((next_ifd, is_exif, False))
+                enqueue_ifd(next_ifd, is_exif, False)
 
             strip_offsets: list[int] = []
             strip_counts: list[int] = []
@@ -250,56 +340,56 @@ def strip_tiff_metadata_lossless(source_path: Path, output_path: Path, *, keep_s
 
                 if not is_exif:
                     if tag_id == _TAG_STRIP_OFFSETS:
-                        strip_offsets = _read_int_array(buf, endian, field_type, count, val_field)
+                        strip_offsets = _read_int_array(buf, endian, field_type, count, val_field, budget)
                     elif tag_id == _TAG_STRIP_BYTE_COUNTS:
-                        strip_counts = _read_int_array(buf, endian, field_type, count, val_field)
+                        strip_counts = _read_int_array(buf, endian, field_type, count, val_field, budget)
                     elif tag_id == _TAG_TILE_OFFSETS:
-                        tile_offsets = _read_int_array(buf, endian, field_type, count, val_field)
+                        tile_offsets = _read_int_array(buf, endian, field_type, count, val_field, budget)
                     elif tag_id == _TAG_TILE_BYTE_COUNTS:
-                        tile_counts = _read_int_array(buf, endian, field_type, count, val_field)
+                        tile_counts = _read_int_array(buf, endian, field_type, count, val_field, budget)
                     elif tag_id == _TAG_SUB_IFDS:
-                        for sub_off in _read_int_array(buf, endian, field_type, count, val_field):
+                        for sub_off in _read_int_array(buf, endian, field_type, count, val_field, budget):
                             if 8 <= sub_off < size:
-                                queue.append((sub_off, False, False))
+                                enqueue_ifd(sub_off, False, False)
                     elif tag_id == _TAG_EXIF_IFD:
-                        exif_targets = _read_int_array(buf, endian, field_type, count, val_field)
+                        exif_targets = _read_int_array(buf, endian, field_type, count, val_field, budget)
                         if not keep_standard:
                             removed_any = True
                             if ext_span is not None:
-                                zero_candidates.append(ext_span)
+                                add_span(zero_candidates, ext_span)
                             for exif_off in exif_targets:
                                 if 8 <= exif_off < size:
-                                    queue.append((exif_off, True, True))
+                                    enqueue_ifd(exif_off, True, True)
                             continue
                         for exif_off in exif_targets:
                             if 8 <= exif_off < size:
-                                queue.append((exif_off, True, False))
+                                enqueue_ifd(exif_off, True, False)
                         kept_entries.append(entry)
                         if ext_span is not None:
-                            protected.append(ext_span)
+                            add_span(protected, ext_span)
                         continue
 
                 raw_val = (
-                    _slice_tag_bytes(buf, field_type, count, val_field, ext_span)
+                    _slice_tag_bytes(buf, field_type, count, val_field, ext_span, budget)
                     if keep_standard and tag_id in _INSPECTABLE_METADATA_TAGS
                     else b""
                 )
                 if _should_strip_tag(tag_id, raw_val, keep_standard=keep_standard):
                     removed_any = True
                     if ext_span is not None:
-                        zero_candidates.append(ext_span)
+                        add_span(zero_candidates, ext_span)
                     continue
 
                 kept_entries.append(entry)
                 if ext_span is not None:
-                    protected.append(ext_span)
+                    add_span(protected, ext_span)
 
             for off, length in zip(strip_offsets, strip_counts, strict=False):
                 if off > 0 and length > 0 and off + length <= size:
-                    protected.append((off, off + length))
+                    add_span(protected, (off, off + length))
             for off, length in zip(tile_offsets, tile_counts, strict=False):
                 if off > 0 and length > 0 and off + length <= size:
-                    protected.append((off, off + length))
+                    add_span(protected, (off, off + length))
 
             if removed_any:
                 ifd_updates.append((ifd_off, kept_entries, next_ifd, entry_count))
@@ -319,10 +409,8 @@ def strip_tiff_metadata_lossless(source_path: Path, output_path: Path, *, keep_s
         if cursor < orig_end:
             buf[cursor:orig_end] = b"\x00" * (orig_end - cursor)
 
-    for span in zero_candidates:
-        if not _overlaps_any(span, protected):
-            start, end = span
-            buf[start:end] = b"\x00" * (end - start)
+    for start, end in _zeroable_spans(zero_candidates, protected):
+        buf[start:end] = b"\x00" * (end - start)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with staged_sibling(output_path) as staged:

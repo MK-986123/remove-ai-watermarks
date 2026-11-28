@@ -85,7 +85,14 @@ _XAI_REGION_SENTINEL_START = b"\xa9cmt\x00"
 _XAI_REGION_SENTINEL_END = b"\x00"
 _STREAM_COPY_BYTES = 1024 * 1024
 STREAM_SCAN_BYTES = 4 * 1024 * 1024
-_MAX_STBL_ENTRIES = 2_000_000
+# Sample-table limits are intentionally both format-specific and aggregate.
+# The scanner reads entries on demand, but still needs a finite CPU / serialized
+# table budget for metadata-only inspection of attacker-controlled media.
+_MAX_STSC_ENTRIES = 4_096
+_MAX_STBL_SAMPLES = 500_000
+_MAX_STBL_CHUNKS = 250_000
+_MAX_STBL_TABLE_BYTES = 3 * 1024 * 1024
+_MAX_STBL_WORK_UNITS = 600_000
 _MAX_SEI_NAL_BYTES = 256 * 1024
 _X264_SEI_UUID_HEX = "dc45e9bde6d948b7962cd820d923eeef"
 
@@ -99,6 +106,33 @@ class IsobmffVideoSeiScan:
     unregistered_uuids: tuple[str, ...] = ()
     ai_sei_spans: tuple[tuple[int, int], ...] = ()
     av1_obu_patches: tuple[tuple[int, int, int, int], ...] = ()
+
+
+@dataclass
+class _StblScanBudget:
+    """Aggregate sample-table byte/work accounting shared by every video track."""
+
+    used_table_bytes: int = 0
+    used_work_units: int = 0
+
+    def consume(
+        self,
+        stsc_count: int,
+        sample_count: int,
+        sample_size_width: int,
+        chunk_count: int,
+        chunk_offset_width: int,
+    ) -> bool:
+        table_bytes = stsc_count * 12 + sample_count * sample_size_width + chunk_count * chunk_offset_width
+        work_units = stsc_count + sample_count + chunk_count
+        if (
+            self.used_table_bytes + table_bytes > _MAX_STBL_TABLE_BYTES
+            or self.used_work_units + work_units > _MAX_STBL_WORK_UNITS
+        ):
+            return False
+        self.used_table_bytes += table_bytes
+        self.used_work_units += work_units
+        return True
 
 
 # TC260-PG-20257A stores an MP4/MOV label as an ``AIGC`` key in
@@ -684,6 +718,7 @@ def _scan_video_stbl_sei(
     ai_sei_spans: set[tuple[int, int]] | None = None,
     av1_obu_patches: set[tuple[int, int, int, int]] | None = None,
     stop_on_first_kling: bool = False,
+    budget: _StblScanBudget | None = None,
 ) -> bool:
     """Walk one video track's sample table and scan H.264/HEVC SEI NALs and AV1 OBU_METADATA."""
     from remove_ai_watermarks._internal.av1_obu import scan_av1_obu_stream_spans
@@ -705,34 +740,33 @@ def _scan_video_stbl_sei(
         return False
     stream.seek(stsc_pay + 4)
     stsc_count = struct.unpack(">I", stream.read(4))[0]
-    if stsc_count == 0 or stsc_count > _MAX_STBL_ENTRIES or stsc_pay + 8 + stsc_count * 12 > stsc_end:
+    if stsc_count == 0 or stsc_count > _MAX_STSC_ENTRIES or stsc_pay + 8 + stsc_count * 12 > stsc_end:
         return False
-    stsc_raw = stream.read(stsc_count * 12)
-    stsc_entries = [struct.unpack_from(">III", stsc_raw, i * 12) for i in range(stsc_count)]
 
     stsz_pay, stsz_end = boxes[b"stsz"]
     if stsz_pay + 12 > stsz_end:
         return False
     stream.seek(stsz_pay + 4)
     fixed_size, sample_count = struct.unpack(">II", stream.read(8))
-    if sample_count > _MAX_STBL_ENTRIES:
+    if sample_count > _MAX_STBL_SAMPLES:
         return False
-    sample_sizes: tuple[int, ...] = ()
+    sample_size_width = 0
     if fixed_size == 0:
         if stsz_pay + 12 + sample_count * 4 > stsz_end:
             return False
-        raw_sizes = stream.read(sample_count * 4)
-        sample_sizes = struct.unpack(f">{sample_count}I", raw_sizes) if sample_count else ()
+        sample_size_width = 4
 
-    (co_pay, co_end), co_width, co_fmt = (boxes[b"stco"], 4, "I") if b"stco" in boxes else (boxes[b"co64"], 8, "Q")
+    (co_pay, co_end), co_width = (boxes[b"stco"], 4) if b"stco" in boxes else (boxes[b"co64"], 8)
     if co_pay + 8 > co_end:
         return False
     stream.seek(co_pay + 4)
     chunk_count = struct.unpack(">I", stream.read(4))[0]
-    if chunk_count > _MAX_STBL_ENTRIES or co_pay + 8 + chunk_count * co_width > co_end:
+    if chunk_count > _MAX_STBL_CHUNKS or co_pay + 8 + chunk_count * co_width > co_end:
         return False
-    raw_co = stream.read(chunk_count * co_width)
-    chunk_offsets = struct.unpack(f">{chunk_count}{co_fmt}", raw_co) if chunk_count else ()
+    if budget is None:
+        budget = _StblScanBudget()
+    if not budget.consume(stsc_count, sample_count, sample_size_width, chunk_count, co_width):
+        return False
 
     fd: int | None = None
     if hasattr(os, "pread"):
@@ -741,18 +775,45 @@ def _scan_video_stbl_sei(
         except (AttributeError, OSError, io.UnsupportedOperation):
             fd = None
 
+    def read_stsc_entry(index: int) -> tuple[int, int, int] | None:
+        raw = _pread_or_seek(stream, fd, stsc_pay + 8 + index * 12, 12)
+        return struct.unpack(">III", raw) if len(raw) == 12 else None
+
+    current_stsc = read_stsc_entry(0)
+    if current_stsc is None:
+        return False
     stsc_idx = 0
+    next_stsc = read_stsc_entry(1) if stsc_count > 1 else None
+    if stsc_count > 1 and next_stsc is None:
+        return False
     sample_idx = 0
-    for chunk_1based, chunk_off in enumerate(chunk_offsets, start=1):
-        while stsc_idx + 1 < len(stsc_entries) and chunk_1based >= stsc_entries[stsc_idx + 1][0]:
+    for chunk_idx in range(chunk_count):
+        if sample_idx >= sample_count:
+            break
+        raw_chunk_off = _pread_or_seek(stream, fd, co_pay + 8 + chunk_idx * co_width, co_width)
+        if len(raw_chunk_off) != co_width:
+            return False
+        chunk_off = int.from_bytes(raw_chunk_off, "big")
+        chunk_1based = chunk_idx + 1
+        while next_stsc is not None and chunk_1based >= next_stsc[0]:
+            current_stsc = next_stsc
             stsc_idx += 1
-        _first_chunk, samples_per_chunk, desc_idx = stsc_entries[stsc_idx]
+            next_stsc = read_stsc_entry(stsc_idx + 1) if stsc_idx + 1 < stsc_count else None
+            if stsc_idx + 1 < stsc_count and next_stsc is None:
+                return False
+        _first_chunk, samples_per_chunk, desc_idx = current_stsc
         codec_cfg = codec_map.get(desc_idx)
-        cur_off = int(chunk_off)
+        cur_off = chunk_off
         for _ in range(samples_per_chunk):
             if sample_idx >= sample_count:
                 break
-            sz = int(fixed_size if fixed_size > 0 else sample_sizes[sample_idx])
+            if fixed_size > 0:
+                sz = fixed_size
+            else:
+                raw_size = _pread_or_seek(stream, fd, stsz_pay + 12 + sample_idx * 4, 4)
+                if len(raw_size) != 4:
+                    return False
+                sz = int.from_bytes(raw_size, "big")
             sample_idx += 1
             if codec_cfg is not None and sz > 0 and cur_off >= 0 and cur_off + sz <= file_size:
                 family, len_size = codec_cfg
@@ -826,6 +887,7 @@ def _scan_stream_video_sei(
     uuids: set[str] = set()
     ai_sei_spans: set[tuple[int, int]] = set()
     av1_obu_patches: set[tuple[int, int, int, int]] = set()
+    stbl_budget = _StblScanBudget()
     for _start, end, box_type, payload in top_boxes:
         if box_type != b"moov":
             continue
@@ -869,6 +931,7 @@ def _scan_stream_video_sei(
                     ai_sei_spans=ai_sei_spans,
                     av1_obu_patches=av1_obu_patches,
                     stop_on_first_kling=stop_on_first_kling,
+                    budget=stbl_budget,
                 ):
                     parsed_tracks += 1
                 else:

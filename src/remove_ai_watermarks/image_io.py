@@ -6,7 +6,7 @@ containing non-ASCII characters (Chinese, Cyrillic, ...). The symptom is a
 ``can't open/read file`` warning and a ``None`` decode even though the file
 exists.
 
-These wrappers route through numpy buffers instead: ``np.fromfile`` /
+These wrappers route through Python/numpy buffers instead: bounded Python reads /
 ``ndarray.tofile`` open the path in Python (full Unicode), and
 ``cv2.imdecode`` / ``cv2.imencode`` do the codec work. The decoded/encoded
 bytes are byte-for-byte identical to ``imread`` / ``imwrite``. On macOS/Linux
@@ -21,7 +21,10 @@ stays cheap in a bare environment (matching the rest of the package).
 
 from __future__ import annotations
 
+import io
 import logging
+import warnings
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -34,12 +37,98 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def imread(path: str | Path, flags: int | None = None) -> NDArray[Any] | None:
+@dataclass(frozen=True, slots=True)
+class ImageReadLimits:
+    """Application budgets enforced before an image reaches a native decoder.
+
+    ``max_decoded_bytes`` uses a conservative 16 bytes per pixel: four 32-bit
+    channels, the largest raster layout OpenCV image decoders can return. Callers
+    that intentionally process larger trusted images can pass an explicit policy
+    to :func:`imread`; public identify and removal paths use the safe defaults.
+    """
+
+    max_compressed_bytes: int = 128 * 1024 * 1024
+    max_width: int = 16_384
+    max_height: int = 16_384
+    max_pixels: int = 40_000_000
+    max_decoded_bytes: int = 512 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        for name in ("max_compressed_bytes", "max_width", "max_height", "max_pixels", "max_decoded_bytes"):
+            if getattr(self, name) <= 0:
+                raise ValueError(f"{name} must be positive")
+
+
+DEFAULT_IMAGE_READ_LIMITS = ImageReadLimits()
+_MAX_DECODED_BYTES_PER_PIXEL = 4 * 4
+
+
+def _read_compressed_image(path: str | Path, limit: int) -> bytes | None:
+    """Read at most ``limit`` encoded bytes, returning None when it is exceeded."""
+    try:
+        with Path(path).open("rb") as stream:
+            encoded = stream.read(limit + 1)
+    except OSError:
+        return None
+    if not encoded or len(encoded) > limit:
+        return None
+    return encoded
+
+
+def _header_within_limits(encoded: bytes, limits: ImageReadLimits) -> bool:
+    """Validate raster geometry with Pillow's lazy header parser before decoding."""
+    try:
+        from PIL import Image
+    except Exception:
+        return False
+
+    _register_heif()
+    try:
+        with warnings.catch_warnings():
+            # The repository policy below is stricter than Pillow's process-global
+            # warning threshold and returns a normal read failure for oversized input.
+            warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(encoded)) as image:
+                width, height = image.size
+    except Exception:
+        return False
+
+    pixels = width * height
+    estimated_decoded_bytes = pixels * _MAX_DECODED_BYTES_PER_PIXEL
+    return (
+        width > 0
+        and height > 0
+        and width <= limits.max_width
+        and height <= limits.max_height
+        and pixels <= limits.max_pixels
+        and estimated_decoded_bytes <= limits.max_decoded_bytes
+    )
+
+
+def _decoded_raster_within_limits(image: NDArray[Any], limits: ImageReadLimits) -> bool:
+    """Recheck the decoder's actual result before callers make additional copies."""
+    height, width = image.shape[:2]
+    return (
+        width <= limits.max_width
+        and height <= limits.max_height
+        and width * height <= limits.max_pixels
+        and image.nbytes <= limits.max_decoded_bytes
+    )
+
+
+def imread(
+    path: str | Path,
+    flags: int | None = None,
+    *,
+    limits: ImageReadLimits = DEFAULT_IMAGE_READ_LIMITS,
+) -> NDArray[Any] | None:
     """Unicode-safe ``cv2.imread`` with a Pillow fallback for HEIC/AVIF.
 
     ``flags`` defaults to ``cv2.IMREAD_COLOR`` (same as ``cv2.imread``). Returns
     ``None`` when the file is missing or cannot be decoded, matching ``cv2.imread``
-    semantics so existing ``if img is None`` checks keep working.
+    semantics so existing ``if img is None`` checks keep working. Encoded size and
+    header-declared geometry are checked against ``limits`` before any native pixel
+    decoder runs.
 
     OpenCV cannot decode HEIC/AVIF (and some other containers), so when its decode
     returns None we fall back to Pillow (:func:`_pil_read`): AVIF is native in modern
@@ -52,24 +141,25 @@ def imread(path: str | Path, flags: int | None = None) -> NDArray[Any] | None:
 
     if flags is None:
         flags = cv2.IMREAD_COLOR
-    try:
-        data = np.fromfile(str(path), dtype=np.uint8)
-    except OSError:
+    encoded = _read_compressed_image(path, limits.max_compressed_bytes)
+    if encoded is None or not _header_within_limits(encoded, limits):
         return None
-    if data.size == 0:
-        return None
+    data = np.frombuffer(encoded, dtype=np.uint8)
     img = cv2.imdecode(data, flags)
     # cv2.imdecode returns None on an undecodable container (HEIC/AVIF); the type stub
     # omits that, hence the ignore.
     if img is not None:  # pyright: ignore[reportUnnecessaryComparison]
-        return img
-    return _pil_read(path, flags)
+        return img if _decoded_raster_within_limits(img, limits) else None
+    fallback = _pil_read(encoded, flags)
+    if fallback is None:
+        return None
+    return fallback if _decoded_raster_within_limits(fallback, limits) else None
 
 
 _heif_registered = False
 
 
-def _pil_read(path: str | Path, flags: int) -> NDArray[Any] | None:
+def _pil_read(encoded: bytes, flags: int) -> NDArray[Any] | None:
     """Decode via Pillow (HEIC/AVIF and any other Pillow-readable container) into the
     cv2 layout ``flags`` implies: grayscale, 3-channel BGR, or BGRA when the source has
     alpha and ``IMREAD_UNCHANGED`` was requested. Returns None if Pillow (with the
@@ -86,7 +176,7 @@ def _pil_read(path: str | Path, flags: int) -> NDArray[Any] | None:
         return None
     _register_heif()
     try:
-        with Image.open(path) as im:
+        with Image.open(io.BytesIO(encoded)) as im:
             im.load()
             if flags == cv2.IMREAD_GRAYSCALE:
                 return np.asarray(im.convert("L"))
