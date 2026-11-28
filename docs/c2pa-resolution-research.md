@@ -31,10 +31,16 @@ endpoint contract or supply a compatible waveform/pixel decoder.
 | `com.etchv.watermark.1` | watermark | `api.etchv.com/c2pa/v1` | request contract unverified | ? | ? |
 | `com.ottxp.koltheia.photonote.1` | fingerprint | `koltheia.ottxp.com/api/softbinding/v1` | request contract unverified | ? | ? |
 | `com.art-koffee.phash.1` | fingerprint | `www.art-koffee.com/c2pa/v1` | request contract unverified | ? | ? |
+| `no.incremental.jeevo.videoseal-1.0` / `.audioseal-0.2` | watermark | `api.jeevo.ai/v1/softbinding` | request contract unverified | ? | ? |
 
 The Etchv, KolTheia, and ArtKoffee endpoints are declared in the [upstream registry revision that introduced them](https://github.com/c2pa-org/softbinding-algorithm-list/blob/529093be86d6b6dad6f0fb912a138740f2b5d2b4/softbinding-algorithm-list.json).
 The registry records their URLs; the providers' request and privacy contracts have not
 been verified. The library does not call them.
+
+The [2026-11-27 registry revision](https://github.com/c2pa-org/softbinding-algorithm-list/blob/643cb2259b5988649c239b16fa573f87e58e6104/softbinding-algorithm-list.json)
+adds Jeevo VideoSeal and AudioSeal entries with the same declared resolution
+endpoint. Its request and privacy contract has not been verified, and the
+library does not call it.
 
 The current registry deprecates `io.blockfact.audio.watermark.32` and adds
 `io.blockfact.image.watermark.32` with the same declared resolution endpoint.
