@@ -38,8 +38,15 @@ def operation_catalog() -> list[dict[str, Any]]:
         parameters: list[dict[str, Any]] = []
         for parameter in command.params:
             kind = parameter.type
+            secret = parameter.name == "hf_token"
             schema: dict[str, Any] = {"type": "string"}
-            if isinstance(kind, click.Choice):
+            if secret:
+                # The public integration accepts the credential as a string on
+                # the isolated child's stdin. The CLI represents the same name
+                # as a value-less hidden-prompt flag, so its BoolParamType must
+                # not leak into the integration schema.
+                schema["type"] = "string"
+            elif isinstance(kind, click.Choice):
                 schema["enum"] = list(kind.choices)
             elif isinstance(kind, click.types.BoolParamType):
                 schema["type"] = "boolean"
@@ -54,9 +61,13 @@ def operation_catalog() -> list[dict[str, Any]]:
             if parameter.multiple:
                 schema = {"type": "array", "items": schema}
             default: Any = parameter.default
-            if isinstance(default, (str, bool, int, float, list, tuple, dict)):
+            if not secret and isinstance(default, (str, bool, int, float, list, tuple, dict)):
                 schema["default"] = list(cast("tuple[Any, ...]", default)) if isinstance(default, tuple) else default
-            schema["description"] = getattr(parameter, "help", None) or parameter.name.replace("_", " ")
+            schema["description"] = (
+                "Hugging Face API token delivered through the isolated execution channel."
+                if secret
+                else (getattr(parameter, "help", None) or parameter.name.replace("_", " "))
+            )
             parameters.append(
                 {
                     "name": parameter.name,
@@ -65,8 +76,8 @@ def operation_catalog() -> list[dict[str, Any]]:
                     "positional": isinstance(parameter, click.Argument),
                     "flags": parameter.opts if isinstance(parameter, click.Option) else [],
                     "negative_flags": parameter.secondary_opts,
-                    "is_flag": getattr(parameter, "is_flag", False),
-                    "secret": parameter.name == "hf_token",
+                    "is_flag": getattr(parameter, "is_flag", False) and not secret,
+                    "secret": secret,
                 }
             )
         operations.append(
@@ -207,6 +218,10 @@ def plan_operation(operation: dict[str, Any], arguments: dict[str, Any]) -> tupl
         name = parameter["name"]
         if name not in values:
             continue
+        # Secret integration values cross the process boundary in the JSON
+        # stdin payload and are installed only inside the isolated child.
+        if parameter.get("secret"):
+            continue
         value = values[name]
         if parameter["positional"]:
             positional.append(str(value))
@@ -270,7 +285,18 @@ def _execute(operation: dict[str, Any], arguments: dict[str, Any]) -> None:
         from remove_ai_watermarks.cli import main
 
         command, _output = plan_operation(operation, arguments)
-        main.main(command, prog_name="remove-ai-watermarks")
+        token = arguments.get("hf_token")
+        previous_token = os.environ.get("HF_TOKEN")
+        try:
+            if token:
+                os.environ["HF_TOKEN"] = token
+            main.main(command, prog_name="remove-ai-watermarks")
+        finally:
+            if token:
+                if previous_token is None:
+                    os.environ.pop("HF_TOKEN", None)
+                else:
+                    os.environ["HF_TOKEN"] = previous_token
         return
     if operation["id"] != "api_draft_text":
         raise ValueError(f"Unsupported API operation: {operation['id']}")

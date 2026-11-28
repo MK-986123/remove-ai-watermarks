@@ -130,29 +130,86 @@ class TestReadBytesAuth:
     a token is present, withheld when it is not, and never sent to the unrelated raw
     CDN host even with a token set."""
 
-    def _urlopen_headers(self, source: str) -> dict[str, str]:
+    def _opened_request(self, source: str):
         response = MagicMock()
         response.__enter__.return_value.read.return_value = b"{}"
-        with patch("scripts.sync_c2pa_soft_bindings.urlopen", return_value=response) as mock_urlopen:
+        opener = MagicMock()
+        opener.open.return_value = response
+        with patch("scripts.sync_c2pa_soft_bindings.build_opener", return_value=opener):
             sync._read_bytes(source)
-        request = mock_urlopen.call_args[0][0]
-        return dict(request.headers)
+        return opener.open.call_args[0][0]
 
     def test_sends_bearer_token_to_github_api(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("GITHUB_TOKEN", "test-token")
-        headers = self._urlopen_headers("https://api.github.com/repos/example/example/commits")
+        headers = dict(self._opened_request("https://api.github.com/repos/example/example/commits").headers)
         assert headers.get("Authorization") == "Bearer test-token"
 
     def test_omits_authorization_without_a_token(self, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv("GITHUB_TOKEN", raising=False)
         monkeypatch.delenv("GH_TOKEN", raising=False)
-        headers = self._urlopen_headers("https://api.github.com/repos/example/example/commits")
+        headers = dict(self._opened_request("https://api.github.com/repos/example/example/commits").headers)
         assert "Authorization" not in headers
 
-    def test_never_sends_the_token_to_the_raw_cdn_host(self, monkeypatch: pytest.MonkeyPatch):
+    @pytest.mark.parametrize(
+        "source",
+        [
+            "https://raw.githubusercontent.com/example/example/main/x.json",
+            "https://api.github.com.example.com/repos/example/example/commits",
+            "https://api.github.com:444/repos/example/example/commits",
+        ],
+    )
+    def test_never_sends_the_token_outside_the_github_api_origin(self, source: str, monkeypatch: pytest.MonkeyPatch):
         monkeypatch.setenv("GITHUB_TOKEN", "test-token")
-        headers = self._urlopen_headers("https://raw.githubusercontent.com/example/example/main/x.json")
+        headers = dict(self._opened_request(source).headers)
         assert "Authorization" not in headers
+
+    def test_rejects_cleartext_source_before_opening(self, monkeypatch: pytest.MonkeyPatch):
+        monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+        with (
+            patch("scripts.sync_c2pa_soft_bindings.build_opener") as build_opener,
+            pytest.raises(ValueError, match="must use HTTPS"),
+        ):
+            sync._read_bytes("http://api.github.com/repos/example/example/commits")
+        build_opener.assert_not_called()
+
+    def test_https_redirect_strips_authorization(self):
+        request = sync.Request(
+            "https://api.github.com/repos/example/example/commits",
+            headers={"Authorization": "Bearer test-token"},
+        )
+
+        redirected = sync._HTTPSRedirectHandler().redirect_request(
+            request,
+            None,
+            302,
+            "Found",
+            {},
+            "https://api.github.com/repositories/1/commits",
+        )
+
+        assert redirected is not None
+        assert "Authorization" not in redirected.headers
+        assert redirected.full_url == "https://api.github.com/repositories/1/commits"
+
+    def test_rejects_cleartext_redirect(self):
+        request = sync.Request("https://example.com/registry.json")
+
+        with pytest.raises(ValueError, match="redirects must use HTTPS"):
+            sync._HTTPSRedirectHandler().redirect_request(
+                request,
+                None,
+                302,
+                "Found",
+                {},
+                "http://example.com/registry.json",
+            )
+
+
+def test_read_bytes_preserves_local_sources(tmp_path):
+    source = tmp_path / "registry.json"
+    source.write_bytes(b"[]")
+
+    assert sync._read_bytes(str(source)) == b"[]"
 
 
 @pytest.mark.parametrize("entry", C2PA_SOFT_BINDING_REGISTRY, ids=lambda entry: entry.algorithm)

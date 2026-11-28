@@ -989,7 +989,7 @@ reach for one only when you know why the default is wrong for your file.
 | `--max-resolution` | Cap the long side before diffusion; 0 = native. |
 | `--tile`, `--tile-size`, `--tile-overlap` | Tiled regeneration for large inputs, as above. |
 | `--cpu-offload` | Stream model components between CPU and GPU to lower CUDA memory pressure, at the cost of speed. |
-| `--hf-token` | Hugging Face token for the model download; also read from the environment and a local `.env`. |
+| `--hf-token` | Open a hidden prompt for the Hugging Face model-download token; `HF_TOKEN` and a local `.env` are also supported. The flag does not accept a value. |
 
 There is no `--model`, `--steps`, `--guidance-scale` or `--device` option; the
 profile pins all four. See [exit behavior](#exit-behavior) for what each command

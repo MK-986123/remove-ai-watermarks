@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 if TYPE_CHECKING:
     from pathlib import Path
 
+import click
 import cv2
 import numpy as np
 import pytest
@@ -318,6 +319,37 @@ class TestInvisibleCommand:
         result = runner.invoke(main, ["invisible", "--help"])
         assert result.exit_code == 0
         assert "invisible" in result.output.lower()
+
+    def test_hf_token_option_is_a_prompt_flag_on_every_diffusion_command(self):
+        """No diffusion command may consume a token value from its argv."""
+        from remove_ai_watermarks import cli
+
+        for command_name in ("invisible", "all", "batch"):
+            command = main.commands[command_name]
+            option = next(param for param in command.params if "--hf-token" in getattr(param, "opts", ()))
+
+            assert isinstance(option, click.Option)
+            assert option.is_flag is True
+            assert option.callback is cli._prompt_hf_token
+
+    def test_hf_token_hidden_prompt_still_reaches_the_engine(self, runner, sample_png, tmp_path):
+        """The interactive replacement preserves authenticated model downloads."""
+        mock_cls, _mock_engine = _mock_invisible_engine()
+        output = tmp_path / "clean.png"
+        with (
+            patch("remove_ai_watermarks.invisible_engine.is_available", return_value=True),
+            patch("remove_ai_watermarks.cli.InvisibleEngine", mock_cls, create=True),
+            patch("remove_ai_watermarks.invisible_engine.InvisibleEngine", mock_cls),
+        ):
+            result = runner.invoke(
+                main,
+                ["invisible", str(sample_png), "-o", str(output), "--hf-token", "--force"],
+                input="prompt-token\n",
+            )
+
+        assert result.exit_code == 0, result.output
+        assert mock_cls.call_args.kwargs["hf_token"] == "prompt-token"
+        assert "prompt-token" not in result.output
 
     def test_invisible_basic(self, runner, sample_png, tmp_path):
         mock_cls, mock_engine = _mock_invisible_engine()

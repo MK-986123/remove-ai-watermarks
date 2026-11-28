@@ -415,15 +415,22 @@ them.
 
 ## Hugging Face authentication
 
-Pass a Hugging Face token directly when the selected model or account requires
-one:
+Set `HF_TOKEN` in the environment when the selected model or account requires
+authentication. The CLI also reads the same name from a local `.env` file, as
+documented in `.env.example`:
 
 ```bash
-remove-ai-watermarks invisible image.png --hf-token "$HF_TOKEN"
+# Set HF_TOKEN through your shell or CI secret store first.
+remove-ai-watermarks invisible image.png
 ```
 
-The CLI also loads `HF_TOKEN` from the environment and from a local `.env`
-file. The same name is documented in `.env.example`.
+For an interactive command, pass the value-less `--hf-token` flag and enter the
+token at the hidden prompt. The flag deliberately does not accept a value, so
+the token is not exposed through process arguments or shell history:
+
+```bash
+remove-ai-watermarks invisible image.png --hf-token
+```
 
 ## Troubleshooting
 

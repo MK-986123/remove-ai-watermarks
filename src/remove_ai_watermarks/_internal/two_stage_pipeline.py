@@ -31,7 +31,7 @@ from remove_ai_watermarks._internal.utils import model_cache_dir
 from remove_ai_watermarks._internal.watermark_profiles import resolve_seed
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
     from remove_ai_watermarks._internal.text_restoration import VerifiedTextManifest
 
@@ -93,6 +93,24 @@ _GLOBAL_PROMPT = "ultra clear and smoothe skin, spotless skin"
 _GLOBAL_NEGATIVE = "moles, freckes, high detail skin"
 _FACE_PROMPT = ""
 _FACE_NEGATIVE = "blurry, ugly, bad quality,"
+
+
+@contextlib.contextmanager
+def _scoped_hf_token(token: str | None) -> Iterator[None]:
+    """Expose an explicit DiffSynth token only while its model stack loads."""
+    if token is None:
+        yield
+        return
+
+    previous = os.environ.get("HF_TOKEN")
+    os.environ["HF_TOKEN"] = token
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("HF_TOKEN", None)
+        else:
+            os.environ["HF_TOKEN"] = previous
 
 
 def edge_pad_to_grid(image: Image.Image, grid: int) -> Image.Image:
@@ -755,10 +773,12 @@ class TwoStageZImagePipeline:
     def _load_zimage(self) -> Any:
         if self._zimage_pipe is not None:
             return self._zimage_pipe
+        with _scoped_hf_token(self.hf_token):
+            return self._load_zimage_with_token()
+
+    def _load_zimage_with_token(self) -> Any:
         self._require_cuda()
         os.environ.setdefault("DIFFSYNTH_DOWNLOAD_SOURCE", "huggingface")
-        if self.hf_token:
-            os.environ.setdefault("HF_TOKEN", self.hf_token)
         try:
             from diffsynth.pipelines.z_image import ModelConfig, ZImagePipeline
         except ImportError as exc:

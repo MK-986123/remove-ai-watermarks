@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 import click
@@ -123,6 +124,29 @@ def test_secret_never_reaches_logs_or_responses(monkeypatch, caplog) -> None:
     assert token not in caplog.text
     assert token not in json.dumps(result)
     assert "[redacted]" in result["stderr"]
+
+
+def test_secret_stays_off_planned_argv_and_is_scoped_to_execution(monkeypatch) -> None:
+    from remove_ai_watermarks.cli import main
+
+    token = "private-test-credential"
+    selected = operation("cli_invisible")
+    parameter = next(item for item in selected["parameters"] if item["name"] == "hf_token")
+    args, _output = integration.plan_operation(selected, {"source": "x.png", "hf_token": token})
+
+    assert parameter["schema"]["type"] == "string"
+    assert parameter["secret"] is True
+    assert "--hf-token" not in args
+    assert token not in args
+
+    observed: list[tuple[list[str], str | None]] = []
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(main, "main", lambda argv, **_kwargs: observed.append((argv, os.environ.get("HF_TOKEN"))))
+
+    integration._execute(selected, {"source": "x.png", "hf_token": token})
+
+    assert observed == [(args, token)]
+    assert "HF_TOKEN" not in os.environ
 
 
 def test_api_draft_text_passes_validated_arguments(monkeypatch, capsys) -> None:

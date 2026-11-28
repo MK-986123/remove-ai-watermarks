@@ -14,8 +14,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
-from urllib.request import Request, urlopen
+from urllib.parse import ParseResult, urlparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 log = logging.getLogger(__name__)
 
@@ -35,6 +35,7 @@ SOURCE_LICENSE = "CC BY 4.0"
 SOURCE_LICENSE_URL = "https://creativecommons.org/licenses/by/4.0/"
 _ALGORITHM_PATTERN = re.compile(r"^[A-Za-z]{2,63}(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+\.?$")
 _DECODED_MEDIA_TYPES = frozenset({"application", "audio", "image", "model", "text", "video"})
+_GITHUB_API_ORIGIN = ("https", "api.github.com", 443)
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,9 +53,42 @@ class RegistryRow:
     deprecated: bool
 
 
+class _HTTPSRedirectHandler(HTTPRedirectHandler):
+    """Follow HTTPS redirects without forwarding credentials from the first request."""
+
+    def redirect_request(
+        self,
+        req: Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Request | None:
+        if urlparse(newurl).scheme != "https":
+            raise ValueError("registry source redirects must use HTTPS")
+        redirected_request = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected_request is not None:
+            redirected_request.remove_header("Authorization")
+        return redirected_request
+
+
+def _https_origin(parsed: ParseResult) -> tuple[str, str, int]:
+    if parsed.hostname is None:
+        raise ValueError("registry network source must be an absolute HTTPS URL")
+    try:
+        port = parsed.port or 443
+    except ValueError as error:
+        raise ValueError("registry network source has an invalid port") from error
+    return parsed.scheme, parsed.hostname, port
+
+
 def _read_bytes(source: str) -> bytes:
     parsed = urlparse(source)
-    if parsed.scheme in {"http", "https"}:
+    if parsed.scheme == "http":
+        raise ValueError("registry network source must use HTTPS")
+    if parsed.scheme == "https":
+        origin = _https_origin(parsed)
         headers = {"User-Agent": "remove-ai-watermarks-c2pa-registry-sync"}
         # api.github.com rate-limits unauthenticated requests to 60/hour PER SOURCE IP,
         # which CI runners exhaust fast since many workflows across many repos share
@@ -64,10 +98,11 @@ def _read_bytes(source: str) -> bytes:
         # raw.githubusercontent.com is a separate, much higher-limit CDN and does not
         # need this.
         token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        if token and parsed.hostname == "api.github.com":
+        if token and origin == _GITHUB_API_ORIGIN:
             headers["Authorization"] = f"Bearer {token}"
         request = Request(source, headers=headers)
-        with urlopen(request, timeout=30) as response:
+        opener = build_opener(_HTTPSRedirectHandler())
+        with opener.open(request, timeout=30) as response:
             return response.read()
     return Path(source).read_bytes()
 
@@ -288,7 +323,7 @@ def render_module(rows: tuple[RegistryRow, ...], *, source: str, revision: str) 
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", default=DEFAULT_SOURCE_URL, help="Upstream JSON URL or local file")
+    parser.add_argument("--source", default=DEFAULT_SOURCE_URL, help="Upstream JSON HTTPS URL or local file")
     parser.add_argument("--revision", help="Source revision; inferred for the official URL")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Generated Python module")
     parser.add_argument("--check", action="store_true", help="Fail if the generated snapshot is stale")
