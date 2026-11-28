@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,10 +13,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills" / "remove-ai-watermarks" / "SKILL.md"
-PLUGIN = ROOT / "skills" / ".claude-plugin" / "plugin.json"
-MARKETPLACE = ROOT / ".claude-plugin" / "marketplace.json"
-CODEX_PLUGIN = ROOT / ".codex-plugin" / "plugin.json"
-CURSOR_PLUGIN = ROOT / ".cursor-plugin" / "plugin.json"
 GEMINI_EXTENSION = ROOT / "gemini-extension.json"
 SERVER_MANIFEST = ROOT / "server.json"
 AGENT_DOC = ROOT / "docs" / "agent-skill.md"
@@ -59,99 +56,21 @@ def test_skill_frontmatter_matches_agent_skills_spec() -> None:
     assert "remove-ai-watermarks" in description
 
 
-def test_project_skills_stay_out_of_public_skill_discovery() -> None:
-    # `npx skills add` and skills.sh discover every SKILL.md under .claude/skills;
-    # metadata.internal hides a maintainer-only skill from that listing.
-    project_skills = sorted((ROOT / ".claude" / "skills").glob("*/SKILL.md"))
-    assert project_skills
-    for path in project_skills:
-        frontmatter = _frontmatter(path.read_text(encoding="utf-8"))
-        assert re.search(r"(?m)^metadata:\n  internal: true$", frontmatter), path
-
-
-def test_plugin_and_marketplace_names_agree() -> None:
-    plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
-    marketplace = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
-    entries = marketplace["plugins"]
-
-    assert plugin["name"] == "remove-ai-watermarks"
-    assert marketplace["name"] == "remove-ai-watermarks"
-    assert len(entries) == 1
-    assert entries[0]["name"] == plugin["name"]
-    assert entries[0]["source"] == "./skills"
-    assert plugin["skills"] == "./"
-    assert plugin["version"] == marketplace["metadata"]["version"]
-    assert plugin["license"] == "Apache-2.0"
-
-
-def test_skill_version_agrees_with_plugin_and_marketplace() -> None:
+def test_skill_version_agrees_with_gemini_extension() -> None:
     text = SKILL.read_text(encoding="utf-8")
     frontmatter = _frontmatter(text)
     metadata_version = re.search(r"(?m)^  version:\s*(.*)$", frontmatter)
     assert metadata_version is not None, "frontmatter metadata.version is missing"
     skill_version = metadata_version.group(1).strip().strip("'\"")
     assert re.match(r"^[0-9]", skill_version)
-    plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
-    marketplace = json.loads(MARKETPLACE.read_text(encoding="utf-8"))
-    codex = json.loads(CODEX_PLUGIN.read_text(encoding="utf-8"))
-    cursor = json.loads(CURSOR_PLUGIN.read_text(encoding="utf-8"))
     gemini = json.loads(GEMINI_EXTENSION.read_text(encoding="utf-8"))
-    assert (
-        skill_version
-        == plugin["version"]
-        == marketplace["metadata"]["version"]
-        == codex["version"]
-        == cursor["version"]
-        == gemini["version"]
-    )
+    assert skill_version == gemini["version"]
 
 
-def test_cursor_and_gemini_manifests_agree_with_claude_plugin() -> None:
-    plugin = json.loads(PLUGIN.read_text(encoding="utf-8"))
-    cursor = json.loads(CURSOR_PLUGIN.read_text(encoding="utf-8"))
+def test_gemini_extension_matches_skill_and_server() -> None:
     gemini = json.loads(GEMINI_EXTENSION.read_text(encoding="utf-8"))
     server_pkg = json.loads(SERVER_MANIFEST.read_text(encoding="utf-8"))["packages"][0]
-
-    allowed_cursor_keys = {
-        "name",
-        "displayName",
-        "version",
-        "description",
-        "author",
-        "publisher",
-        "homepage",
-        "repository",
-        "license",
-        "logo",
-        "keywords",
-        "category",
-        "commands",
-        "skills",
-        "rules",
-        "mcp",
-        "mcpServers",
-        "minClientVersions",
-    }
-    assert set(cursor) <= allowed_cursor_keys
-    shared_fields = (
-        "name",
-        "displayName",
-        "version",
-        "description",
-        "author",
-        "homepage",
-        "repository",
-        "license",
-        "keywords",
-    )
-    for field in shared_fields:
-        assert cursor[field] == plugin[field], field
-    assert cursor["skills"] == "./skills/"
-    assert (ROOT / cursor["logo"]).is_file()
-    assert (ROOT / cursor["skills"] / "remove-ai-watermarks" / "SKILL.md").is_file()
-
-    for field in ("name", "version", "description"):
-        assert gemini[field] == plugin[field], field
+    assert gemini["name"] == SKILL.parent.name
     assert gemini["contextFileName"] == "skills/remove-ai-watermarks/SKILL.md"
     assert (ROOT / gemini["contextFileName"]).is_file()
     expected_args: list[str] = []
@@ -166,6 +85,25 @@ def test_cursor_and_gemini_manifests_agree_with_claude_plugin() -> None:
     server = gemini["mcpServers"]["remove-ai-watermarks"]
     assert server["command"] == server_pkg["runtimeHint"]
     assert server["args"] == expected_args
+
+
+def test_no_tracked_code_matches_the_scanner_dynamic_execution_rule() -> None:
+    """Keep the lexical guard used by public skill catalog scanners."""
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.py", "*.js", "*.mjs", "*.cjs", "*.ts", "*.tsx", "*.jsx"],  # noqa: S607
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.split()
+    assert tracked
+    rule = re.compile(r"\beval\s*\(")
+    offenders = [
+        name
+        for name in tracked
+        if (ROOT / name).is_file() and rule.search((ROOT / name).read_text(encoding="utf-8", errors="ignore"))
+    ]
+    assert offenders == []
 
 
 def test_skill_stays_under_the_500_line_budget() -> None:

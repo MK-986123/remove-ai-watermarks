@@ -504,8 +504,8 @@ start-offset routing without relying on the VFR branch.
 
 ## Signal discovery cadence
 
-The project skill [signal-discovery](../.claude/skills/signal-discovery/SKILL.md)
-orchestrates the corpus audits in this plan. `scripts/corpus_gap_scan.py` is only
+The former signal-discovery project skill orchestrated the corpus audits in this
+plan. `scripts/corpus_gap_scan.py` is only
 the metadata-serialization probe inside that workflow. It now records raw
 markers, input shapes, identify errors, integrity clashes, unattributed results,
 and blind-marker candidates, but it does not cover visible marks, proprietary
