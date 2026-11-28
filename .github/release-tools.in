@@ -1,0 +1,4 @@
+# Regenerate with: uv pip compile --only-binary :all: --python-version 3.12 --python-platform linux --generate-hashes --output-file .github/release-tools.txt .github/release-tools.in
+# Release automation runs these dependencies while deployment credentials are present.
+huggingface-hub==1.33.0
+packaging==26.3

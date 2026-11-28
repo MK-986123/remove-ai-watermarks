@@ -183,16 +183,18 @@ def test_space_pin_is_dispatched_before_the_factory_rebuild() -> None:
 
 
 @pytest.mark.skipif(os.name != "posix" or shutil.which("bash") is None, reason="Executes an Ubuntu Bash workflow")
-def test_clawhub_uses_local_install(tmp_path: Path) -> None:
+def test_clawhub_uses_locked_local_install(tmp_path: Path) -> None:
+    install = _step("distribute.yml", "clawhub", "Install locked ClawHub CLI")["run"]
+    assert "npm ci" in install
+    assert "--ignore-scripts" in install
+    lock = json.loads((ROOT / ".github/release-clawhub/package-lock.json").read_text(encoding="utf-8"))
+    assert all("integrity" in package for path, package in lock["packages"].items() if path)
     script = _step("distribute.yml", "clawhub", "Publish the agent skill when its version moved")["run"]
     script = script.replace("${{ github.event.release.name || github.ref_name }}", "test")
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    # A fresh runner installs the executable locally; no global clawhub exists.
-    npm = bin_dir / "npm"
-    npm.write_text('#!/bin/sh\nmkdir -p node_modules/.bin\ncp "$CLAW_STUB" node_modules/.bin/clawhub\n')
-    npm.chmod(0o755)
-    stub = tmp_path / "claw-stub"
+    bin_dir = tmp_path / ".github/release-clawhub/node_modules/.bin"
+    bin_dir.mkdir(parents=True)
+    # Installation has already completed before the credentialed publish step.
+    stub = bin_dir / "clawhub"
     stub.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALL_LOG"\n'
         'if [ "$1" = inspect ]; then cat skills/remove-ai-watermarks/SKILL.md; fi\n'
@@ -203,9 +205,7 @@ def test_clawhub_uses_local_install(tmp_path: Path) -> None:
     skill.write_text('metadata:\n  version: "1.0.5"\n')
     env = {
         **os.environ,
-        "PATH": str(bin_dir) + ":/usr/bin:/bin",
         "CLAWHUB_TOKEN": "synthetic",
-        "CLAW_STUB": str(stub),
         "CALL_LOG": str(tmp_path / "calls"),
     }
     result = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)

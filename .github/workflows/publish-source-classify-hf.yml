@@ -50,6 +50,8 @@ jobs:
             /README.md
             /pyproject.toml
             /uv.lock
+            /.github/release-tools.txt
+            /.github/release-leaderboard.txt
             /docs/source-classify-hf
             /docs/ai-image-detector-leaderboard
             /scripts
@@ -57,7 +59,14 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
+          version: "0.13.5"
           python-version: "3.12"
+
+      - name: Install locked release tools
+        run: |
+          uv venv --python 3.12 .venv-release-tools
+          uv pip sync --no-config --python .venv-release-tools/bin/python \
+            --require-hashes --no-build --no-cache .github/release-tools.txt
 
       - name: Download derivative model weights
         env:
@@ -85,6 +94,13 @@ jobs:
           test "${#expected}" -eq 64
           echo "$expected  weights/$artifact" | sha256sum --check
 
+      - name: Prepare optional locked benchmark runtime
+        if: ${{ inputs.recompute_leaderboard }}
+        run: |
+          uv sync --frozen --no-dev --no-install-project --extra source-classify --no-build --no-cache
+          uv pip install --no-config --python .venv/bin/python --require-hashes --no-build --no-cache \
+            -r .github/release-leaderboard.txt
+
       - name: Publish model card and weights to Hugging Face
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -97,8 +113,7 @@ jobs:
             exit 1
           fi
           gh_tag="${INPUT_GH_TAG:-$(jq -r .github_release_tag docs/source-classify-hf/metrics.json)}"
-          uv run --no-project --with huggingface-hub \
-            python scripts/publish_source_classify_hf.py \
+          .venv-release-tools/bin/python scripts/publish_source_classify_hf.py \
             --src weights \
             --target hf \
             --github-release-tag "$gh_tag" \
@@ -118,8 +133,7 @@ jobs:
             exit 0
           fi
           gh_tag="${INPUT_GH_TAG:-$(jq -r .github_release_tag docs/source-classify-hf/metrics.json)}"
-          uv run --no-project \
-            python scripts/publish_source_classify_hf.py \
+          .venv-release-tools/bin/python scripts/publish_source_classify_hf.py \
             --src weights \
             --target github \
             --github-release-tag "$gh_tag" \
@@ -135,14 +149,13 @@ jobs:
           set -euo pipefail
           artifact="$(jq -r .artifact_file docs/source-classify-hf/metrics.json)"
           pub_rev="$(tr -d '[:space:]' < weights/published_revision.txt)"
-          uv_args=(--no-project --with huggingface-hub)
+          script_python=.venv-release-tools/bin/python
           extra_args=()
           if [ "${RECOMPUTE}" = "true" ]; then
-            uv_args=(--extra source-classify --with pyarrow)
+            script_python=.venv/bin/python
             extra_args=(--recompute-raiw)
           fi
-          uv run "${uv_args[@]}" \
-            python scripts/sync_ai_detector_leaderboard.py \
+          "$script_python" scripts/sync_ai_detector_leaderboard.py \
             --weights "weights/$artifact" \
             --raiw-revision "$pub_rev" \
             "${extra_args[@]}" \

@@ -174,6 +174,18 @@ jobs:
     needs: resolve
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ needs.resolve.outputs.version }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.5"
+          python-version: "3.12"
+      - name: Install locked release tools
+        run: |
+          uv venv --python 3.12 .venv-release-tools
+          uv pip sync --no-config --python .venv-release-tools/bin/python \
+            --require-hashes --no-build --no-cache .github/release-tools.txt
       - name: Bump the Space pin, then factory-rebuild
         env:
           GH_TOKEN: ${{ secrets.RAIW_HF_SPACE_TOKEN }}
@@ -259,8 +271,7 @@ jobs:
             fi
           fi
 
-          python3 -m pip install --quiet huggingface_hub
-          python3 - <<'PY'
+          .venv-release-tools/bin/python - <<'PY'
           import os
           from huggingface_hub import HfApi
           HfApi(token=os.environ["HF_TOKEN"]).restart_space(
@@ -276,6 +287,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: v${{ needs.resolve.outputs.version }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - name: Install locked ClawHub CLI
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix .github/release-clawhub
       - name: Publish the agent skill when its version moved
         env:
           CLAWHUB_TOKEN: ${{ secrets.CLAWHUB_TOKEN }}
@@ -286,7 +303,6 @@ jobs:
             echo "CLAWHUB_TOKEN secret is not set; skipping ClawHub publish."
             exit 0
           fi
-          npm install --silent --no-fund --no-audit clawhub
           skill_version=$(python3 - <<'PY'
           import re
           text = open("skills/remove-ai-watermarks/SKILL.md", encoding="utf-8").read()
@@ -295,15 +311,15 @@ jobs:
           print(m.group(1))
           PY
           )
-          ./node_modules/.bin/clawhub login --token "$CLAWHUB_TOKEN" >/dev/null
-          published=$(./node_modules/.bin/clawhub inspect remove-ai-watermarks --file SKILL.md 2>/dev/null \
+          .github/release-clawhub/node_modules/.bin/clawhub login --token "$CLAWHUB_TOKEN" >/dev/null
+          published=$(.github/release-clawhub/node_modules/.bin/clawhub inspect remove-ai-watermarks --file SKILL.md 2>/dev/null \
             | python3 -c 'import re,sys; t=sys.stdin.read(); m=re.search(r"(?m)^  version:\s*[\"'"'"']?([^\"'"'"'\s]+)", t); print(m.group(1) if m else "")' || true)
           if [ "$published" = "$skill_version" ]; then
             echo "ClawHub already at $skill_version; nothing to publish."
             exit 0
           fi
           echo "ClawHub at ${published:-<none>}; publishing skill $skill_version."
-          ./node_modules/.bin/clawhub skill publish skills/remove-ai-watermarks \
+          .github/release-clawhub/node_modules/.bin/clawhub skill publish skills/remove-ai-watermarks \
             --slug remove-ai-watermarks \
             --name "Remove AI Watermarks" \
             --version "$skill_version" \
@@ -314,6 +330,18 @@ jobs:
     needs: resolve
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: v${{ needs.resolve.outputs.version }}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.13.5"
+          python-version: "3.12"
+      - name: Install locked release tools
+        run: |
+          uv venv --python 3.12 .venv-release-tools
+          uv pip sync --no-config --python .venv-release-tools/bin/python \
+            --require-hashes --no-build --no-cache .github/release-tools.txt
       - name: Sync and publish the ComfyUI nodes
         env:
           GH_TOKEN: ${{ secrets.COMFYUI_RELEASE_TOKEN }}
@@ -385,9 +413,8 @@ jobs:
             sleep 5
           done
           echo "ComfyUI sync run $run_id did not finish in time; checking the registry."
-          python3 -m pip install --quiet packaging
           if curl -fsSL "https://api.comfy.org/nodes/remove-ai-watermarks/versions" \
-            | VERSION="$version" python3 -c '
+            | VERSION="$version" .venv-release-tools/bin/python -c '
           import json, os, sys
           from packaging.requirements import InvalidRequirement, Requirement
           from packaging.utils import canonicalize_name

@@ -1,0 +1,4 @@
+# Regenerate with: uv pip compile --only-binary :all: --python-version 3.12 --python-platform linux --generate-hashes --output-file .github/release-leaderboard.txt .github/release-leaderboard.in
+# Optional benchmark recomputation adds these wheels to the frozen project environment.
+numpy==2.3.5
+pyarrow==26.0.1
