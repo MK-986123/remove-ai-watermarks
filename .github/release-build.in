@@ -1,0 +1,3 @@
+# Regenerate with: uv pip compile --generate-hashes --output-file .github/release-build-constraints.txt .github/release-build.in
+# Keep this backend version reviewed before updating its hashes.
+hatchling==1.33.0
