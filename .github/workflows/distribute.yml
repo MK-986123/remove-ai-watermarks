@@ -176,7 +176,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: v${{ needs.resolve.outputs.version }}
+          # Tool locks belong to this workflow, including when redistributing an older tag.
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/release-tools.txt
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
@@ -286,7 +290,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout: .github/release-clawhub
+      - name: Checkout the released skill
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
           ref: v${{ needs.resolve.outputs.version }}
+          path: release
+          persist-credentials: false
+          sparse-checkout: skills/remove-ai-watermarks
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: "24.22.3"
@@ -305,7 +318,7 @@ jobs:
           fi
           skill_version=$(python3 - <<'PY'
           import re
-          text = open("skills/remove-ai-watermarks/SKILL.md", encoding="utf-8").read()
+          text = open("release/skills/remove-ai-watermarks/SKILL.md", encoding="utf-8").read()
           m = re.search(r"(?m)^  version:\s*[\"']?([^\"'\s]+)", text)
           assert m, "skill version missing"
           print(m.group(1))
@@ -319,7 +332,7 @@ jobs:
             exit 0
           fi
           echo "ClawHub at ${published:-<none>}; publishing skill $skill_version."
-          .github/release-clawhub/node_modules/.bin/clawhub skill publish skills/remove-ai-watermarks \
+          .github/release-clawhub/node_modules/.bin/clawhub skill publish release/skills/remove-ai-watermarks \
             --slug remove-ai-watermarks \
             --name "Remove AI Watermarks" \
             --version "$skill_version" \
@@ -332,7 +345,10 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: v${{ needs.resolve.outputs.version }}
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: /.github/release-tools.txt
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.13.5"
