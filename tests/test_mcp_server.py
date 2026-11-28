@@ -295,6 +295,12 @@ def test_invalid_arguments_are_refused_before_anything_runs(tool: str, arguments
         (0, "", False),
         (2, "", False),
         (1, "Error: boom", True),
+        (
+            1,
+            "remove_ai_watermarks.text_api | Text API failure request_id=abc endpoint=http://127.0.0.1 "
+            "status=None request_bytes=120 response_bytes=0 reason=ConnectionRefusedError",
+            True,
+        ),
         # Click's own usage errors also exit 2; they are failures, not a no-signal verdict.
         (2, "Usage: cli metadata [OPTIONS] SOURCE\nError: Invalid value for 'SOURCE'", True),
     ],
@@ -309,6 +315,22 @@ def test_only_failures_are_tool_errors(returncode: int, stderr: str, is_error: b
     assert ("not proof of a clean file" in result["content"][0]["text"]) is (returncode == 2 and not is_error)
     if is_error:
         assert stderr.splitlines()[-1] in result["content"][0]["text"]
+
+
+def test_tool_results_omit_legacy_text_api_body_diagnostics() -> None:
+    local_text = "private local document prose " * 300
+    stderr = (
+        "remove_ai_watermarks.text_api | Text API failure endpoint=http://127.0.0.1:11434/v1/chat/completions "
+        f"payload={local_text} status=None body= reason=ConnectionRefusedError"
+    )
+    runner = _Recorder(returncode=1, stderr=stderr)
+
+    result = mcp_server.call_tool("remove", {"path": "a.png"}, runner)
+
+    serialized = json.dumps(result)
+    assert local_text not in serialized
+    assert "private local document prose" not in serialized
+    assert "Text API diagnostics omitted" in serialized
 
 
 def test_serve_answers_line_by_line_and_reports_parse_errors() -> None:

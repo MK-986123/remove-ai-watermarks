@@ -6,6 +6,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
+from time import sleep
 
 import pytest
 
@@ -21,6 +22,9 @@ class Endpoint:
     status: int = 200
     body: object = None
     headers: dict[str, str] = field(default_factory=dict)
+    chunked: bool = False
+    chunk_size: int | None = None
+    chunk_delay: float = 0.0
 
 
 def completion(content: str, finish: str = "stop", **message: object) -> dict:
@@ -44,9 +48,25 @@ def endpoint() -> Iterator[Endpoint]:
             self.send_response(state.status)
             for name, value in state.headers.items():
                 self.send_header(name, value)
-            self.send_header("Content-Length", str(len(raw)))
+            if state.chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            elif not any(name.lower() == "content-length" for name in state.headers):
+                self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            self.wfile.write(raw)
+            if not state.chunked:
+                self.wfile.write(raw)
+                return
+            chunk_size = state.chunk_size or max(1, len(raw))
+            try:
+                for offset in range(0, len(raw), chunk_size):
+                    chunk = raw[offset : offset + chunk_size]
+                    self.wfile.write(f"{len(chunk):x}\r\n".encode() + chunk + b"\r\n")
+                    self.wfile.flush()
+                    if state.chunk_delay:
+                        sleep(state.chunk_delay)
+                self.wfile.write(b"0\r\n\r\n")
+            except (BrokenPipeError, ConnectionResetError):
+                return
 
         def log_message(self, *_args: object) -> None:
             pass
@@ -86,10 +106,14 @@ def test_endpoint_is_opt_in_and_protected_facts_roundtrip(endpoint: Endpoint, ca
     assert "12" not in messages[1]["content"]
     assert "Maya" not in messages[1]["content"]
     assert "[[RAIW_SPAN_" in messages[1]["content"]
-    assert "request endpoint=" in caplog.text
-    assert "response status=200" in caplog.text
+    assert "Text API request request_id=" in caplog.text
+    assert "Text API response request_id=" in caplog.text
+    assert "status=200" in caplog.text
+    assert "request_bytes=" in caplog.text
+    assert "response_bytes=" in caplog.text
     assert "synthetic-secret" not in caplog.text
-    assert "test-model" in caplog.text
+    assert "test-model" not in caplog.text
+    assert "The curator Maya" not in caplog.text
 
 
 @pytest.mark.parametrize("entry", ["api", "invisible", "all"])
@@ -209,8 +233,42 @@ def test_http_failures_do_not_retry_or_expose_credentials(
     assert key not in str(error.value)
     assert key not in caplog.text
     assert json.dumps(key)[1:-1] not in caplog.text
-    assert "[redacted]" in caplog.text
-    assert "test-model" in caplog.text
+    assert "Tools need repairs." not in caplog.text
+    assert f"status={status}" in caplog.text
+    assert "request_bytes=" in caplog.text
+    assert "response_bytes=" in caplog.text
+    assert "test-model" not in caplog.text
+
+
+def test_declared_oversized_response_is_rejected_before_reading(endpoint: Endpoint) -> None:
+    endpoint.headers["Content-Length"] = str(api._MAX_RESPONSE_BYTES + 1)
+    endpoint.body = b"{}"
+    rewrite = api.build_text_api_rewriter(base_url=endpoint.url, model="test-model")
+    with pytest.raises(RuntimeError, match="request failed"):
+        rewrite("Tools need repairs.")
+    assert len(endpoint.requests) == 1
+
+
+def test_chunked_oversized_response_is_rejected_incrementally(endpoint: Endpoint) -> None:
+    endpoint.chunked = True
+    endpoint.chunk_size = 32 * 1024
+    endpoint.body = b"x" * (api._MAX_RESPONSE_BYTES + 1)
+    rewrite = api.build_text_api_rewriter(base_url=endpoint.url, model="test-model")
+    with pytest.raises(RuntimeError, match="request failed"):
+        rewrite("Tools need repairs.")
+    assert len(endpoint.requests) == 1
+
+
+def test_total_timeout_stops_continuous_chunked_response(endpoint: Endpoint, caplog: pytest.LogCaptureFixture) -> None:
+    endpoint.chunked = True
+    endpoint.chunk_size = 1
+    endpoint.chunk_delay = 0.01
+    endpoint.body = b"x" * 1024
+    rewrite = api.build_text_api_rewriter(base_url=endpoint.url, model="test-model", timeout=0.1)
+    with pytest.raises(RuntimeError, match="request failed"):
+        rewrite("Tools need repairs.")
+    assert "Total timeout exceeded" in caplog.text
+    assert len(endpoint.requests) == 1
 
 
 def test_redirect_does_not_forward_the_request_or_key(endpoint: Endpoint) -> None:
@@ -243,13 +301,14 @@ def test_json_escaped_credential_is_never_returned(endpoint: Endpoint) -> None:
         rewrite("Tools need repairs.")
 
 
-def test_json_escaped_error_credential_is_redacted(endpoint: Endpoint, caplog: pytest.LogCaptureFixture) -> None:
+def test_json_escaped_error_credential_is_not_logged(endpoint: Endpoint, caplog: pytest.LogCaptureFixture) -> None:
     endpoint.status = 500
     endpoint.body = rb'{"error":"synthetic-\u0073ecret"}'
     rewrite = api.build_text_api_rewriter(base_url=endpoint.url, model="test-model", api_key="synthetic-secret")
     with pytest.raises(RuntimeError, match="HTTP 500"):
         rewrite("Tools need repairs.")
-    assert "[redacted]" in caplog.text
+    assert r"synthetic-\u0073ecret" not in caplog.text
+    assert "status=500" in caplog.text
 
 
 @pytest.mark.parametrize(
@@ -315,6 +374,8 @@ def test_transport_failure_cannot_expose_key(
     with pytest.raises(RuntimeError, match="request failed") as error:
         rewrite("Tools need repairs.")
     assert "synthetic-secret" not in caplog.text + str(error.value)
+    assert "Tools need repairs." not in caplog.text
+    assert "reason=OSError" in caplog.text
     assert endpoint.requests == []
 
 
