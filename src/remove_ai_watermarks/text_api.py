@@ -6,10 +6,15 @@ import json
 import logging
 import math
 import re
-from http.client import HTTPConnection, HTTPException, HTTPSConnection
+from contextlib import suppress
+from http.client import HTTPConnection, HTTPException, HTTPResponse, HTTPSConnection
 from importlib.util import find_spec
+from socket import SHUT_RDWR, socket
+from threading import Event, Timer
+from time import monotonic
 from typing import TYPE_CHECKING, Literal, Protocol, TypedDict, cast
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 from remove_ai_watermarks.text import build_text_api_rewriter as build_text_api_rewriter
 from remove_ai_watermarks.text import verify_text_rewrite_facts
@@ -20,6 +25,36 @@ if TYPE_CHECKING:
 __all__ = ["build_text_api_document_rewriters", "build_text_api_rewriter", "build_text_api_strict_residual_rewriter"]
 
 log = logging.getLogger(__name__)
+
+_MAX_RESPONSE_BYTES = 1024 * 1024
+_RESPONSE_READ_BYTES = 64 * 1024
+
+
+class _ResponseReadError(Exception):
+    pass
+
+
+def _read_response_body(response: HTTPResponse, *, deadline: float, deadline_expired: Event) -> bytes:
+    content_length = response.getheader("Content-Length")
+    if content_length is not None:
+        if not content_length.isascii() or not content_length.isdecimal():
+            raise _ResponseReadError("Text API returned an invalid Content-Length header.")
+        if int(content_length) > _MAX_RESPONSE_BYTES:
+            raise _ResponseReadError(f"Text API response exceeds the {_MAX_RESPONSE_BYTES}-byte limit.")
+    chunks: list[bytes] = []
+    received = 0
+    while True:
+        if deadline_expired.is_set() or monotonic() >= deadline:
+            raise _ResponseReadError("Text API request exceeded its total timeout.")
+        chunk = response.read1(min(_RESPONSE_READ_BYTES, _MAX_RESPONSE_BYTES + 1 - received))
+        if deadline_expired.is_set() or monotonic() >= deadline:
+            raise _ResponseReadError("Text API request exceeded its total timeout.")
+        if not chunk:
+            return b"".join(chunks)
+        received += len(chunk)
+        if received > _MAX_RESPONSE_BYTES:
+            raise _ResponseReadError(f"Text API response exceeds the {_MAX_RESPONSE_BYTES}-byte limit.")
+        chunks.append(chunk)
 
 
 class _ChatCompletion(Protocol):
@@ -80,7 +115,10 @@ def build_chat_completion_client(
     Masking and acceptance belong to ``text.build_text_api_rewriter``, which
     calls this transport with the shared policy. No model-quality claim follows
     from transport success.
-    Full request/response bodies are logged with the configured key redacted.
+    Diagnostics contain request identifiers, endpoint metadata and byte counts,
+    never request or response bodies.
+    Responses are limited to one MiB, and ``timeout`` bounds both socket-idle
+    waits and total request time.
     """
     try:
         parsed = urlsplit(base_url)
@@ -135,28 +173,33 @@ def build_chat_completion_client(
     request_path = parsed.path.rstrip("/") + "/chat/completions"
     hostname = parsed.hostname or ""
 
-    def redact(value: str) -> str:
-        if api_key:
-            secrets = {api_key, json.dumps(api_key)[1:-1]}
-            if not any(secret in value for secret in secrets):
-                try:
-                    normalized = json.dumps(json.loads(value), ensure_ascii=False)
-                except ValueError:
-                    normalized = value
-                if any(secret in normalized for secret in secrets):
-                    value = normalized
-            for secret in sorted(secrets, key=len, reverse=True):
-                value = value.replace(secret, "[redacted]")
-        return value
+    def contains_api_key(value: str) -> bool:
+        if not api_key:
+            return False
+        secrets = {api_key, json.dumps(api_key)[1:-1]}
+        if any(secret in value for secret in secrets):
+            return True
+        try:
+            normalized = json.dumps(json.loads(value), ensure_ascii=False)
+        except ValueError:
+            return False
+        return any(secret in normalized for secret in secrets)
 
-    def warn_failure(payload: str, reason: str, status: int | None = None, body: str = "") -> None:
+    def warn_failure(
+        request_id: str,
+        reason: str,
+        request_bytes: int,
+        status: int | None = None,
+        response_bytes: int = 0,
+    ) -> None:
         log.warning(
-            "Text API failure endpoint=%s payload=%s status=%s body=%s reason=%s",
-            redact(endpoint),
-            redact(payload),
+            "Text API failure request_id=%s endpoint=%s status=%s request_bytes=%s response_bytes=%s reason=%s",
+            request_id,
+            endpoint,
             status,
-            redact(body),
-            redact(reason),
+            request_bytes,
+            response_bytes,
+            reason,
         )
 
     def complete(messages: list[dict[str, str]], *, response_format: dict[str, object] | None = None) -> str:
@@ -169,40 +212,78 @@ def build_chat_completion_client(
         }
         if response_format is not None:
             request["response_format"] = response_format
-        payload = json.dumps(request, ensure_ascii=False)
+        payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        request_id = uuid4().hex
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = "Bearer " + api_key
-        log.info("Text API request endpoint=%s payload=%s", redact(endpoint), redact(payload))
+        log.info("Text API request request_id=%s endpoint=%s request_bytes=%s", request_id, endpoint, len(payload))
         connection_class = HTTPSConnection if parsed.scheme == "https" else HTTPConnection
         connection = connection_class(hostname, port=parsed.port, timeout=timeout)
+        deadline = monotonic() + timeout
+        deadline_expired = Event()
+        transport_socket: socket | None = None
+
+        def expire_deadline() -> None:
+            deadline_expired.set()
+            active_socket = transport_socket if transport_socket is not None else connection.sock
+            if active_socket is not None:
+                with suppress(OSError):
+                    active_socket.shutdown(SHUT_RDWR)
+                with suppress(OSError):
+                    active_socket.close()
+
+        watchdog = Timer(max(0.0, deadline - monotonic()), expire_deadline)
+        watchdog.daemon = True
+        response: HTTPResponse | None = None
+        watchdog.start()
         try:
-            connection.request("POST", request_path, body=payload.encode("utf-8"), headers=headers)
+            connection.request("POST", request_path, body=payload, headers=headers)
+            transport_socket = connection.sock
+            if deadline_expired.is_set() or monotonic() >= deadline:
+                raise _ResponseReadError("Text API request exceeded its total timeout.")
             response = connection.getresponse()
-            raw_body = response.read()
+            raw_body = _read_response_body(response, deadline=deadline, deadline_expired=deadline_expired)
             body = raw_body.decode("utf-8", errors="replace")
             status = response.status
-            log.info("Text API response status=%s body=%s", status, redact(body))
-        except (HTTPException, OSError, ValueError) as error:
-            warn_failure(payload, f"{type(error).__name__}: {error}")
+            log.info(
+                "Text API response request_id=%s endpoint=%s status=%s response_bytes=%s",
+                request_id,
+                endpoint,
+                status,
+                len(raw_body),
+            )
+            if deadline_expired.is_set() or monotonic() >= deadline:
+                raise _ResponseReadError("Text API request exceeded its total timeout.")
+        except (_ResponseReadError, HTTPException, OSError, ValueError) as error:
+            reason = (
+                f"Total timeout exceeded after {timeout:g} seconds"
+                if deadline_expired.is_set() or monotonic() >= deadline
+                else type(error).__name__
+            )
+            warn_failure(request_id, reason, len(payload))
             raise RuntimeError("Text API request failed.") from None
         finally:
+            watchdog.cancel()
+            watchdog.join()
+            if response is not None:
+                response.close()
             connection.close()
         if not 200 <= status < 300:
-            warn_failure(payload, "HTTP error", status, body)
+            warn_failure(request_id, "HTTP error", len(payload), status, len(raw_body))
             raise RuntimeError(f"Text API returned HTTP {status}.")
         try:
             raw_body.decode("utf-8")
         except UnicodeError:
-            warn_failure(payload, "Invalid UTF-8", status, body)
+            warn_failure(request_id, "Invalid UTF-8", len(payload), status, len(raw_body))
             raise RuntimeError("Text API returned invalid UTF-8.") from None
-        if redact(body) != body:
-            warn_failure(payload, "Credential reflected in response", status, body)
+        if contains_api_key(body):
+            warn_failure(request_id, "Credential reflected in response", len(payload), status, len(raw_body))
             raise RuntimeError("Text API response contained the configured credential.")
         try:
             return _completion_text(body)
-        except RuntimeError as error:
-            warn_failure(payload, str(error), status, body)
+        except RuntimeError:
+            warn_failure(request_id, "Invalid completion", len(payload), status, len(raw_body))
             raise
 
     return complete

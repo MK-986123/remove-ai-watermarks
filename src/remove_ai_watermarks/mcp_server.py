@@ -591,11 +591,19 @@ def call_tool(name: str, arguments: dict[str, Any], runner: Runner = run_cli) ->
     return _tool_result(completed, args, output)
 
 
+def _safe_tool_stderr(stderr: str) -> str:
+    """Suppress legacy Text API diagnostics that may contain document bodies."""
+    text_api_record = any(marker in stderr for marker in ("Text API request", "Text API response", "Text API failure"))
+    if text_api_record and any(field in stderr for field in (" payload=", " body=")):
+        return "Text API diagnostics omitted because they contained request or response content."
+    return stderr
+
+
 def _tool_result(completed: subprocess.CompletedProcess[str], args: list[str], output: str | None) -> dict[str, Any]:
     """Preserve CLI exit semantics for legacy and catalog-backed operations."""
     code = completed.returncode
     text = completed.stdout.strip()
-    stderr = completed.stderr.strip()[-4000:]
+    stderr = _safe_tool_stderr(completed.stderr).strip()[-4000:]
     structured: dict[str, Any] = {"command": ["remove-ai-watermarks", *args], "exit_code": code, "output": output}
     if ("--json" in args or not args) and text:
         with contextlib.suppress(json.JSONDecodeError):
