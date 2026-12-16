@@ -182,8 +182,77 @@ def test_space_pin_is_dispatched_before_the_factory_rebuild() -> None:
     assert waiter.group(1).lstrip() == waiter.group(1)
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="Creates local release snapshots")
+@pytest.mark.parametrize("job", ["hf-space", "clawhub", "comfyui"])
+def test_distribution_can_redistribute_a_tag_without_tool_locks(tmp_path: Path, job: str) -> None:
+    repository = tmp_path / "repository"
+    repository.mkdir()
+
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            ["git", "-C", str(repository), "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+            check=True,
+            capture_output=True,
+        ).stdout
+
+    git("init")
+    skill_path = Path("skills/remove-ai-watermarks/SKILL.md")
+    (repository / skill_path).parent.mkdir(parents=True)
+    (repository / skill_path).write_text('metadata:\n  version: "1.0.5"\n')
+    git("add", ".")
+    git("commit", "-m", "Historical release without tooling locks")
+    git("tag", "v0.76.0")
+    manifests = [Path(".github/release-tools.txt"), Path(".github/release-clawhub/package-lock.json")]
+    for path in [*manifests, Path(".github/release-clawhub/package.json")]:
+        (repository / path).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(ROOT / path, repository / path)
+    (repository / skill_path).write_text('metadata:\n  version: "2.0.0"\n')
+    git("add", ".")
+    git("commit", "-m", "Current workflow with reviewed tooling")
+    workflow_sha = git("rev-parse", "HEAD").decode().strip()
+
+    workspace = tmp_path / "workspace"
+    for step in _workflow("distribute.yml")["jobs"][job]["steps"]:
+        if not step.get("uses", "").startswith("actions/checkout@"):
+            continue
+        options = step.get("with", {})
+        ref = options.get("ref", workflow_sha)
+        ref = ref.replace("${{ github.workflow_sha }}", workflow_sha)
+        ref = ref.replace("${{ needs.resolve.outputs.version }}", "0.76.0")
+        destination = workspace / options.get("path", "")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "clone", "--quiet", "--no-checkout", "--shared", str(repository), str(destination)], check=True
+        )
+        if "sparse-checkout" in options:
+            mode = "--cone" if options.get("sparse-checkout-cone-mode", True) else "--no-cone"
+            patterns = options["sparse-checkout"].splitlines()
+            subprocess.run(
+                ["git", "-C", str(destination), "sparse-checkout", "set", mode, *patterns],
+                check=True,
+            )
+        subprocess.run(["git", "-C", str(destination), "checkout", "--quiet", "--detach", ref], check=True)
+    manifest = manifests[1] if job == "clawhub" else manifests[0]
+    assert (workspace / manifest).read_bytes() == (ROOT / manifest).read_bytes()
+    if job == "clawhub":
+        assert (workspace / ".github/release-clawhub/package.json").is_file()
+        assert 'version: "1.0.5"' in (workspace / "release" / skill_path).read_text()
+
+
+@pytest.mark.parametrize(
+    ("workflow", "job"),
+    [("distribute.yml", name) for name in ("hf-space", "clawhub", "comfyui")]
+    + [("publish-source-classify-hf.yml", "publish")],
+)
+def test_dependency_preparation_has_no_persisted_checkout_credentials(workflow: str, job: str) -> None:
+    for step in _workflow(workflow)["jobs"][job]["steps"]:
+        if step.get("uses", "").startswith("actions/checkout@"):
+            assert step.get("with", {}).get("persist-credentials") is False
+
+
 @pytest.mark.skipif(os.name != "posix" or shutil.which("bash") is None, reason="Executes an Ubuntu Bash workflow")
-def test_clawhub_uses_locked_local_install(tmp_path: Path) -> None:
+@pytest.mark.parametrize("published_version", ["1.0.5", "1.0.4"])
+def test_clawhub_uses_locked_local_install(tmp_path: Path, published_version: str) -> None:
     install = _step("distribute.yml", "clawhub", "Install locked ClawHub CLI")["run"]
     assert "npm ci" in install
     assert "--ignore-scripts" in install
@@ -197,23 +266,30 @@ def test_clawhub_uses_locked_local_install(tmp_path: Path) -> None:
     stub = bin_dir / "clawhub"
     stub.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALL_LOG"\n'
-        'if [ "$1" = inspect ]; then cat skills/remove-ai-watermarks/SKILL.md; fi\n'
+        'if [ "$1" = inspect ]; then printf "metadata:\\n  version: \\"%s\\"\\n" "$PUBLISHED_VERSION"; fi\n'
     )
     stub.chmod(0o755)
-    skill = tmp_path / "skills/remove-ai-watermarks/SKILL.md"
+    skill = tmp_path / "release/skills/remove-ai-watermarks/SKILL.md"
     skill.parent.mkdir(parents=True)
     skill.write_text('metadata:\n  version: "1.0.5"\n')
     env = {
         **os.environ,
         "CLAWHUB_TOKEN": "synthetic",
         "CALL_LOG": str(tmp_path / "calls"),
+        "PUBLISHED_VERSION": published_version,
     }
     result = subprocess.run(["bash", "-c", script], cwd=tmp_path, env=env, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert (tmp_path / "calls").read_text().splitlines() == [
+    expected_calls = [
         "login --token synthetic",
         "inspect remove-ai-watermarks --file SKILL.md",
     ]
+    if published_version != "1.0.5":
+        expected_calls.append(
+            "skill publish release/skills/remove-ai-watermarks --slug remove-ai-watermarks "
+            "--name Remove AI Watermarks --version 1.0.5 --changelog Agent skill sync for the test release."
+        )
+    assert (tmp_path / "calls").read_text().splitlines() == expected_calls
 
 
 @pytest.mark.skipif(os.name != "posix" or shutil.which("bash") is None, reason="Executes an Ubuntu Bash workflow")
